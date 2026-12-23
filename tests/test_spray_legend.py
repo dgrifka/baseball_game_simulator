@@ -21,11 +21,6 @@ import pytest  # noqa: E402
 from Simulator import visualizations as viz  # noqa: E402
 from Simulator.style import PALETTE  # noqa: E402
 
-# The strip's own numbers, as spray_chart passes them to title_axes().
-STRIP_HEIGHT_FRAC = 0.16
-STRIP_TOP_PAD = 0.02
-STRIP_BOTTOM = 1.0 - STRIP_HEIGHT_FRAC - STRIP_TOP_PAD
-
 OUTCOME_LABELS = ('Out', '1B', '2B', '3B', 'HR')
 
 
@@ -84,7 +79,12 @@ def _measure(fig):
             if 0 < a.get_position().height < 0.05 and a.get_position().width > 0.2]
     assert len(bars) == 1, f"expected one colorbar axes, found {len(bars)}"
 
+    # The header's own bottom edge, read off the strip it reserved.
+    strips = [a for a in fig.axes if a.get_label() == 'title_strip']
+    assert len(strips) == 1, f"expected one title strip, found {len(strips)}"
+
     return {
+        'strip_bottom': strips[0].get_position().y0,
         'label': frac(label[0]),
         'bar': bars[0].get_position(),
         'outcomes': [frac(t) for t in outcome_row],
@@ -130,11 +130,11 @@ def banded_palette():
 
 
 def _assert_legend_below_strip(boxes):
-    label, bar = boxes['label'], boxes['bar']
+    label, bar, strip_bottom = boxes['label'], boxes['bar'], boxes['strip_bottom']
 
-    assert label.y1 < STRIP_BOTTOM - 0.01, (
+    assert label.y1 < strip_bottom - 0.01, (
         f"legend label top at {label.y1:.4f} is not clear of the strip bottom "
-        f"({STRIP_BOTTOM:.4f})"
+        f"({strip_bottom:.4f})"
     )
     assert bar.y1 < label.y0, (
         f"colorbar top at {bar.y1:.4f} overlaps the label bottom ({label.y0:.4f})"

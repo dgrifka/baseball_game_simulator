@@ -11,15 +11,22 @@ contributions). Provides:
   duplicated ``team_colors.get(name, ['#333','#666'])[0]`` call sites).
 - stamp_header(): two-line title block at fig coords, used by all four
   charts so vertical spacing matches.
+- draw_game_header(): the two-row header shared by the charts of one game,
+  sized as a share of the image's width.
 - finalize(): standardized savefig + watermark + close trio.
 - lighten(): RGB blend toward white, used for walk-segment dilution.
 """
 
+import io
 import os
+
+import numpy as np
 from matplotlib import rcParams, font_manager
 from matplotlib.colors import to_rgb
+from matplotlib.image import imread
 from matplotlib.offsetbox import AnnotationBbox, OffsetImage
 from matplotlib.patches import Rectangle
+from matplotlib.textpath import text_to_path
 
 
 PALETTE = {
@@ -351,6 +358,199 @@ def draw_title_block(ax, title, subtitle_lines=None, *,
                 transform=ax.transAxes)
 
 
+# The game header, used by the charts that show one game. Everything in it is a
+# share of the image's WIDTH, so it reads the same on every chart whatever the
+# chart's shape. The _HEADER_* sizes are pixels in an image shown
+# HEADER_VIEW_PX wide, which is about a phone's width.
+GAME_BAND_SHARE = 0.085      # band height / saved image width
+HEADER_VIEW_PX = 390
+_HEADER_TITLE = 9.8          # title font size
+_HEADER_LINE = 6.1           # result line, handle and site font size
+_HEADER_PITCH = 11.5         # title baseline -> result line baseline
+_HEADER_LOGO = 22.0          # logo height
+_HEADER_INSET = 6.0          # band edge -> text, and logo -> band edge
+_HEADER_LOGO_GAP = 4.0       # credit text -> logo
+_CAP_HEIGHT = 0.73           # capital letter height / font size
+_SAVE_PAD_IN = 0.1           # what finalize() leaves around the image
+
+# The longest result line that is drawn, in multiples of its own font size.
+# One number for every chart, so the images of one game always agree on the
+# line. Set from the narrowest chart in DejaVu Sans, the widest font in
+# _BODY_FONTS: the spray chart at Fenway Park, whose foul lines are the
+# shortest, has room for 38.36.
+RESULT_LINE_MAX_EMS = 38.0
+
+
+def _line_ems(text):
+    """Width of ``text`` in the body font, in multiples of the font size.
+
+    Read from the font's own unhinted metrics, so the answer does not move
+    with a figure's dpi or size.
+    """
+    prop = font_manager.FontProperties(family=rcParams['font.family'], size=100)
+    return text_to_path.get_text_width_height_descent(text, prop, False)[0] / 100
+
+
+def _pick_result_line(result_lines):
+    """The first line within RESULT_LINE_MAX_EMS, or the last one if none is."""
+    for line in result_lines:
+        if _line_ems(line) <= RESULT_LINE_MAX_EMS:
+            return line
+    return result_lines[-1]
+
+
+def draw_game_header(fig, title, result_lines, *, logo=None, handle=None,
+                     site=None, width_in=None):
+    """Draw the two-row header shared by the charts of one game.
+
+    Row one is ``title`` with ``handle`` at the right; row two is one result
+    line with ``site`` at the right; ``logo`` spans both rows at the band's
+    right end. There is no divider rule. ``result_lines`` is a list, longest
+    first, and the first one within ``RESULT_LINE_MAX_EMS`` is drawn.
+
+    The band is ``GAME_BAND_SHARE`` of ``width_in`` tall, and every size in
+    the header follows from ``width_in`` too. It is the width in inches the
+    image is expected to be saved at, and defaults to the figure's width.
+    ``fit_band_to_content`` seats the header again from the real saved width.
+
+    Returns the band's bottom edge as a figure fraction. That edge is final,
+    so the caller can place the body from it.
+    """
+    fig_w, fig_h = fig.get_size_inches()
+    if width_in is None:
+        width_in = fig_w
+    height = GAME_BAND_SHARE * width_in / fig_h
+    strip = title_axes(fig, height_frac=height, top_pad=0.0, right_reserve=0.0)
+
+    title_ink = PALETTE.get('title_ink')
+    stamp_color = PALETTE.get('stamp_ink') or PALETTE['text_muted']
+
+    def put(text, ha, color, **kw):
+        return strip.text(0, 0, text, ha=ha, va='baseline', color=color,
+                          transform=strip.transAxes, **kw)
+
+    header = {
+        'bottom': 1.0 - height,
+        'title': put(title, 'left', title_ink or PALETTE['text'],
+                     fontweight='bold', fontfamily=_HEADING_FONTS),
+        'line': put(_pick_result_line(result_lines), 'left',
+                    title_ink or PALETTE['text_muted']),
+        'handle': None if handle is None else put(handle, 'right', stamp_color),
+        'site': None if site is None else put(site, 'right', stamp_color),
+        'logo': None,
+    }
+    if logo is not None:
+        lax = fig.add_axes([0, 0, 1, 1], label='watermark_logo')
+        # Unclipped: the axes edge falls between pixels and would shave a row
+        # off the disc, which shows as a flat top.
+        lax.imshow(logo, interpolation='antialiased').set_clip_on(False)
+        lax.axis('off')
+        lax.set_facecolor('none')
+        lax.set_zorder(strip.get_zorder() - 1)
+        header['logo'] = lax
+        header['logo_aspect'] = logo.shape[1] / logo.shape[0]
+    fig._dtw_game_header = header
+    _seat_game_header(fig, width_in, 0.0, 1.0)
+    return header['bottom']
+
+
+def _seat_game_header(fig, width_in, x0, x1):
+    """Size the header for an image ``width_in`` wide, between x0 and x1.
+
+    ``x0`` and ``x1`` are figure fractions. The band's bottom edge stays where
+    draw_game_header() put it; only its top moves with ``width_in``.
+    """
+    header, strip = fig._dtw_game_header, fig._dtw_strip
+    fig_w, fig_h = fig.get_size_inches()
+    unit = width_in / HEADER_VIEW_PX           # one header pixel, in inches
+    bottom = header['bottom']
+    band_px = GAME_BAND_SHARE * HEADER_VIEW_PX
+    height = band_px * unit / fig_h
+    if fig._dtw_band is not None:
+        fig._dtw_band.set_bounds(x0, bottom, x1 - x0, height)
+
+    inset = _HEADER_INSET * unit / fig_w
+    strip_w = x1 - x0 - 2 * inset
+    strip.set_position([x0 + inset, bottom, strip_w, height])
+
+    credit_x = 1.0
+    if header['logo'] is not None:
+        w = _HEADER_LOGO * header['logo_aspect'] * unit / fig_w
+        h = _HEADER_LOGO * unit / fig_h
+        header['logo'].set_position([x1 - inset - w, bottom + (height - h) / 2, w, h])
+        credit_x -= (w + _HEADER_LOGO_GAP * unit / fig_w) / strip_w
+
+    # Centre the two rows, from the top of the title's capitals to the result
+    # line's baseline.
+    block = _CAP_HEIGHT * _HEADER_TITLE + _HEADER_PITCH
+    row_two = (band_px - block) / 2 / band_px
+    row_one = row_two + _HEADER_PITCH / band_px
+    for name, x, y, size in (('title', 0.0, row_one, _HEADER_TITLE),
+                             ('line', 0.0, row_two, _HEADER_LINE),
+                             ('handle', credit_x, row_one, _HEADER_LINE),
+                             ('site', credit_x, row_two, _HEADER_LINE)):
+        text = header[name]
+        if text is not None:
+            text.set_position((x, y))
+            text.set_fontsize(size * unit * 72)
+
+
+def _body_extent(fig):
+    """Where the visible ink under the game header starts and ends.
+
+    Returns ``(x0, x1, saved_in)``: the ink's left and right edges as figure
+    fractions, and the width in inches the image will be saved at. An axes box
+    can be wider than what is drawn in it, so this draws the body on its own
+    and looks for pixels that differ from the background.
+    """
+    header = fig._dtw_game_header
+    hidden = [a for a in (fig._dtw_band, fig._dtw_strip, header['logo'])
+              if a is not None]
+    for artist in hidden:
+        artist.set_visible(False)
+    try:
+        box = fig.get_tightbbox(fig.canvas.get_renderer())
+        buf = io.BytesIO()
+        fig.savefig(buf, format='png', dpi=fig.dpi, bbox_inches=box,
+                    facecolor=PALETTE['bg'], edgecolor='none')
+    finally:
+        for artist in hidden:
+            artist.set_visible(True)
+    buf.seek(0)
+    pixels = imread(buf)[..., :3]
+    ink = np.abs(pixels - np.array(to_rgb(PALETTE['bg']))).sum(axis=2) > 0.1
+    cols = np.nonzero(ink.any(axis=0))[0]
+    if len(cols) == 0:
+        return None
+    fig_w = fig.get_size_inches()[0]
+    per_col = box.width / ink.shape[1]
+    return ((box.x0 + cols[0] * per_col) / fig_w,
+            (box.x0 + (cols[-1] + 1) * per_col) / fig_w,
+            box.width + 2 * _SAVE_PAD_IN)
+
+
+def _fit_game_header(fig):
+    """fit_band_to_content() for a figure with draw_game_header().
+
+    The band is never widened for the header's own text. A result line that
+    does not clear the site prints a warning instead.
+    """
+    extent = _body_extent(fig)
+    if extent is None:
+        return None
+    x0, x1, saved_in = extent
+    _seat_game_header(fig, saved_in, x0, x1)
+
+    header = fig._dtw_game_header
+    if header['site'] is not None:
+        renderer = fig.canvas.get_renderer()
+        gap = (header['site'].get_window_extent(renderer).x0
+               - header['line'].get_window_extent(renderer).x1)
+        if gap < header['line'].get_fontsize() * fig.dpi / 72:
+            print("Warning: game header result line does not fit")
+    return x0, x1
+
+
 def fit_band_to_content(fig, *, inset=BAND_INSET):
     """Match the title band's width to the plot beneath it.
 
@@ -364,8 +564,16 @@ def fit_band_to_content(fig, *, inset=BAND_INSET):
     band if the strip's own text is wider than the plot.
 
     Called by ``finalize``; a no-op without a band or a strip. Never raises.
+    A figure with ``draw_game_header()`` is matched to its visible ink instead.
     """
     from matplotlib.transforms import Bbox
+
+    if getattr(fig, '_dtw_game_header', None) is not None:
+        try:
+            return _fit_game_header(fig)
+        except Exception as e:
+            print(f"Warning: could not fit the game header to the plot: {e}")
+            return None
 
     band = getattr(fig, '_dtw_band', None)
     strip = getattr(fig, '_dtw_strip', None)

@@ -11,7 +11,6 @@ from matplotlib.transforms import Bbox
 import matplotlib.colors as colors
 import pandas as pd
 import numpy as np
-from scipy import stats
 import joblib
 
 from Simulator.constants import (
@@ -22,7 +21,8 @@ from Simulator.constants import (
 from Simulator.game_simulator import prepare_batted_ball_features
 from Simulator.style import (
     PALETTE, apply_base_style, get_team_color, lighten, darken,
-    stamp_header, title_axes, draw_title_block, finalize, heading_font,
+    stamp_header, title_axes, draw_title_block, draw_game_header, finalize,
+    heading_font,
 )
 from matplotlib.offsetbox import OffsetImage, AnnotationBbox
 import requests
@@ -352,12 +352,35 @@ def _contrast_text(bg_color):
     return 'white' if _ratio('white') > _ratio(PALETTE['text']) else PALETTE['text']
 
 
-def _dtw_subtitle(away_name, away_score, home_name, home_score,
+# MLB's own club abbreviations, for a header line that is too long with the
+# full names. One entry per key of team_colors.
+SHORT_NAMES = {
+    'D-backs': 'ARI', 'Braves': 'ATL', 'Orioles': 'BAL', 'Red Sox': 'BOS',
+    'Cubs': 'CHC', 'White Sox': 'CWS', 'Reds': 'CIN', 'Guardians': 'CLE',
+    'Rockies': 'COL', 'Tigers': 'DET', 'Astros': 'HOU', 'Royals': 'KC',
+    'Angels': 'LAA', 'Dodgers': 'LAD', 'Marlins': 'MIA', 'Brewers': 'MIL',
+    'Twins': 'MIN', 'Mets': 'NYM', 'Yankees': 'NYY', 'Athletics': 'ATH',
+    'Phillies': 'PHI', 'Pirates': 'PIT', 'Padres': 'SD', 'Giants': 'SF',
+    'Mariners': 'SEA', 'Cardinals': 'STL', 'Rays': 'TB', 'Rangers': 'TEX',
+    'Blue Jays': 'TOR', 'Nationals': 'WSH',
+    'American League All-Stars': 'AL', 'National League All-Stars': 'NL',
+}
+
+
+def _result_lines(away_name, away_score, home_name, home_score,
                   formatted_date, pcts):
-    """The shared 'Actual: ... DTW: ...' subtitle line."""
-    return (f"Actual: {away_name} {away_score} - {home_name} {home_score}   "
-            f"({formatted_date})    DTW: {away_name} {pcts['away']}% • "
-            f"{home_name} {pcts['home']}% • Tie {pcts['tie']}%")
+    """The game header's result line: ``[full names, short names]``.
+
+    The percentages follow the order of the score. A name with no short form
+    keeps its full name.
+    """
+    def line(away, home):
+        return (f"{away} {away_score}, {home} {home_score}  ({formatted_date})"
+                f"    Deserved to win: {pcts['away']}% / {pcts['home']}%, "
+                f"tie {pcts['tie']}%")
+    return [line(away_name, home_name),
+            line(SHORT_NAMES.get(away_name, away_name),
+                 SHORT_NAMES.get(home_name, home_name))]
 
 
 def _out_path(images_dir, away_name, home_name, away_score, home_score,
@@ -608,9 +631,6 @@ def run_dist(num_simulations, home_runs_scored, away_runs_scored, home_team, awa
     max_runs = int(max(home_runs_scored.max(), away_runs_scored.max()))
     bins = np.arange(max_runs + 2) - 0.5  # bars centered on integer runs
 
-    home_mode = int(stats.mode(home_runs_scored, keepdims=True).mode.flatten()[0])
-    away_mode = int(stats.mode(away_runs_scored, keepdims=True).mode.flatten()[0])
-
     home_color = get_team_color(team_colors, home_team, idx=0)
     away_color = get_team_color(team_colors, away_team, idx=0)
 
@@ -629,11 +649,18 @@ def run_dist(num_simulations, home_runs_scored, away_runs_scored, home_team, awa
         r, g, b = darken(away_color, 0.45)
         away_color = colors.to_hex((r, g, b))
 
-    # Reserve space at the top for a dedicated title strip.
     fig = plt.figure(figsize=(12, 8.5), dpi=150)
     try:
         fig.patch.set_facecolor(PALETTE['bg'])
-        ax = fig.add_axes([0.08, 0.10, 0.88, 0.70])
+        # The header comes first: the plot takes the height it leaves.
+        # width_in is the saved width, a little under the figure's 12 in.
+        band_bottom = draw_game_header(
+            fig, 'How many runs did each team deserve?',
+            _result_lines(away_team, away_score, home_team, home_score,
+                          formatted_date, percentages),
+            logo=_watermark_logo_rgba(), handle=WATERMARK_HANDLE,
+            site=WATERMARK_SITE, width_in=11.4)
+        ax = fig.add_axes([0.08, 0.10, 0.88, band_bottom - 0.05 - 0.10])
         ax.set_facecolor(PALETTE['bg'])
 
         # Histograms — solid fills, thin matching edges (no hatches).
@@ -706,23 +733,6 @@ def run_dist(num_simulations, home_runs_scored, away_runs_scored, home_team, awa
         # Upper left: run distributions are right-skewed, so the upper right
         # is where the tail lives and the upper left is reliably empty.
         ax.legend(loc='upper right', frameon=False, fontsize=11)
-
-        # Dedicated title strip at the top of the figure (separate axes
-        # from the plot, so it can't collide with bars / legend / score
-        # badges). Title big and bold; subtitle in two muted lines below a
-        # thin divider rule.
-        tax = title_axes(fig, height_frac=0.13, top_pad=0.02)
-        subtitle_lines = [
-            _dtw_subtitle(away_team, away_score, home_team, home_score,
-                          formatted_date, percentages),
-            f'Most Likely: {away_team} {away_mode} - {home_team} {home_mode}',
-        ]
-        draw_title_block(tax,
-                         f'Distribution of Runs Scored  —  {num_simulations:,} Simulations',
-                         subtitle_lines,
-                         title_size=20, subtitle_size=11,
-                         logo=_watermark_logo_rgba(), handle=WATERMARK_HANDLE,
-                         site=WATERMARK_SITE)
 
         filepath = _out_path(images_dir, away_team, home_team,
                              away_score, home_score, percentages, 'rd')
@@ -1048,7 +1058,7 @@ def player_contribution_chart(home_outcomes, away_outcomes, home_team, away_team
                 _load_headshot(pid)
 
     # ------- Figure with two independent axes -------
-    # Add ~1.5" of vertical headroom for the dedicated title strip.
+    # Add ~1.5" of vertical headroom for the header.
     if has_pitchers:
         fig, (ax_hit, ax_pitch) = plt.subplots(
             2, 1, figsize=(14, max(11.5, (n_hitters + n_pitchers) * 0.52 + 4.5)),
@@ -1061,8 +1071,15 @@ def player_contribution_chart(home_outcomes, away_outcomes, home_team, away_team
     try:
 
         fig.patch.set_facecolor(PALETTE['bg'])
-        # Reserve top of figure for title strip; subplots pulled down accordingly.
-        fig.subplots_adjust(top=0.85)
+        # The header comes first: the panels take the height it leaves.
+        # width_in is the saved width, a little under the figure's 14 in.
+        band_bottom = draw_game_header(
+            fig, 'Who contributed most?',
+            _result_lines(away_team, away_score, home_team, home_score,
+                          formatted_date, percentages),
+            logo=_watermark_logo_rgba(), handle=WATERMARK_HANDLE,
+            site=WATERMARK_SITE, width_in=13.1)
+        fig.subplots_adjust(top=band_bottom - 0.035)
 
         # ------- Helper: draw one section -------
         def _draw_section(ax, entries, stat_key):
@@ -1183,19 +1200,6 @@ def player_contribution_chart(home_outcomes, away_outcomes, home_team, away_team
         rep_bb_color, rep_walk_color = _draw_section(ax_hit, sorted_hitters, 'pa')
         ax_hit.set_xlabel('Estimated Total Bases', fontsize=12, labelpad=8,
                           color=PALETTE['text'])
-
-        # Dedicated title strip — matches Run Distribution and Spray Chart.
-        # Reserves its own axes at the top of the figure with title, divider
-        # rule, and subtitle row below.
-        fig_h = fig.get_size_inches()[1]
-        strip_height_frac = max(0.10, min(0.16, 1.5 / fig_h))
-        tax = title_axes(fig, height_frac=strip_height_frac, top_pad=0.015)
-        subtitle = _dtw_subtitle(away_team, away_score, home_team, home_score,
-                                 formatted_date, percentages)
-        draw_title_block(tax, 'Player Contributions by Estimated Total Bases',
-                         [subtitle], title_size=22, subtitle_size=12,
-                         logo=_watermark_logo_rgba(), handle=WATERMARK_HANDLE,
-                         site=WATERMARK_SITE)
 
         ax_hit.set_title('Hitting  —  Estimated Bases', fontsize=13, fontweight='bold',
                         loc='left', color=PALETTE['text_muted'], pad=8,
@@ -1779,20 +1783,25 @@ def spray_chart(home_outcomes, away_outcomes,
     home_display_name = get_display_team_name(home_team)
     away_display_name = get_display_team_name(away_team)
 
-    # Title-strip geometry, named once: the legend below the strip is placed
-    # from the strip's own bottom edge, so the two can never drift apart.
-    strip_height_frac = 0.16
-    strip_top_pad = 0.02
-    strip_bottom = 1.0 - strip_height_frac - strip_top_pad
-
     fig, (ax_away, ax_home) = plt.subplots(1, 2, figsize=(16, 9.5), dpi=150)
     try:
         fig.patch.set_facecolor(PALETTE['bg'])
         for ax in (ax_away, ax_home):
             ax.set_facecolor(PALETTE['bg'])
-        # top=0.74 (not 0.78) leaves the legend its own lane: an equal-aspect
-        # field at a deep stadium pushes the team heading up toward the strip.
-        plt.subplots_adjust(left=0.015, right=0.985, top=0.74, bottom=0.05, wspace=0.0)
+        # The header comes first: the legend hangs off its bottom edge and the
+        # fields sit below that. width_in is the saved width, a little under
+        # the figure's 16 in.
+        band_bottom = draw_game_header(
+            fig, 'Who hit the ball better?',
+            _result_lines(away_display_name, away_score,
+                          home_display_name, home_score,
+                          formatted_date, percentages),
+            logo=_watermark_logo_rgba(), handle=WATERMARK_HANDLE,
+            site=WATERMARK_SITE, width_in=15.7)
+        # The 0.08 leaves the legend its own lane: an equal-aspect field at a
+        # deep stadium pushes the team heading up toward the header.
+        plt.subplots_adjust(left=0.015, right=0.985, top=band_bottom - 0.08,
+                            bottom=0.05, wspace=0.0)
     
         # Process outcomes
         batted_balls = {'home': [], 'away': []}
@@ -1929,24 +1938,11 @@ def spray_chart(home_outcomes, away_outcomes,
                          fontsize=16, fontweight='bold', pad=8,
                          color=PALETTE['text'], fontfamily=heading_font())
 
-        # Dedicated title strip — title, divider rule, then subtitle row.
-        # Outcome legend is mounted to the right edge of the same strip so
-        # everything reads as one cohesive header (no more colliding with
-        # the watermark or the field).
-        tax = title_axes(fig, height_frac=strip_height_frac, top_pad=strip_top_pad)
-        subtitle = _dtw_subtitle(away_display_name, away_score,
-                                 home_display_name, home_score,
-                                 formatted_date, percentages)
-        draw_title_block(tax, "Batted Ball Spray Chart", [subtitle],
-                         title_size=22, subtitle_size=12,
-                         logo=_watermark_logo_rgba(), handle=WATERMARK_HANDLE,
-                         site=WATERMARK_SITE)
-
-        # Continuous Estimated Bases legend — horizontal colorbar inset.
-        # Centered at fig x=0.5 and hung off the strip's bottom edge, so the
+        # Continuous Estimated Bases legend: a horizontal colorbar inset.
+        # Centered at fig x=0.5 and hung off the header's bottom edge, so the
         # whole legend (label, bar, outcome row) sits in clear air below the
         # band rather than straddling it.
-        cbar_ax = fig.add_axes([0.35, strip_bottom - 0.075, 0.30, 0.018])
+        cbar_ax = fig.add_axes([0.35, band_bottom - 0.075, 0.30, 0.018])
         sm = ScalarMappable(norm=ESTIMATED_BASES_NORM, cmap=ESTIMATED_BASES_CMAP)
         sm.set_array([])
         cbar = fig.colorbar(sm, cax=cbar_ax, orientation='horizontal')
@@ -1955,7 +1951,7 @@ def spray_chart(home_outcomes, away_outcomes,
         cbar.set_ticks([])
         cbar.outline.set_visible(False)
 
-        fig.text(0.5, strip_bottom - 0.030, 'Estimated Bases',
+        fig.text(0.5, band_bottom - 0.030, 'Estimated Bases',
                  fontsize=11, fontweight='bold', ha='center', va='top',
                  color=PALETTE['text'], fontfamily=heading_font())
 
