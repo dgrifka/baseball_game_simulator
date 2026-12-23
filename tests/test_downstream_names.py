@@ -22,8 +22,8 @@ DOWNSTREAM_NAMES = {
         "team_palette", "venue_names",
     ],
     "Simulator.game_simulator": [
-        "calculate_total_bases", "create_detailed_outcomes_df", "outcome_rankings",
-        "outcomes", "outcomes_by_inning", "simulator",
+        "calculate_total_bases", "count_home_unused_outs", "create_detailed_outcomes_df",
+        "outcome_rankings", "outcomes", "outcomes_by_inning", "simulator",
     ],
     "Simulator.get_game_information": ["fetch_games", "get_game_info", "team_info"],
     "Simulator.style": ["PALETTE"],
