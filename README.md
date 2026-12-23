@@ -254,6 +254,11 @@ A replay can also run longer or shorter than the real game, since it ends when
 a team's events run out and not after nine innings. A home team that wins
 without batting in the bottom of the ninth brings fewer events to its replays
 than the visitors bring to theirs, which tilts the replays toward the visitors.
+A walk-off winner is short the same way, by the outs it never used. `simulator`
+can give those outs back. Pass `home_unused_outs`, and in each replay where the
+home team is tied or behind it bats again from empty bases until that many outs
+are made. `count_home_unused_outs` reads the number from a game's plays. It is
+off unless a caller passes it.
 
 The replays also score more than the real night did. The Dodgers' most common
 replay total is 9 runs and the Blue Jays' is 7, beside a real 5 to 4.
@@ -507,8 +512,10 @@ replays.
 
 Symbols: $N$ is the number of replays (10,000 on this page), $R_i$ and $R_i'$
 the team's and the other team's runs in replay $i$, and $\mathbf{1}[\cdot]$ is 1
-when the bracket is true and 0 when it is not. Equal totals count as ties. From
-`simulator` in `Simulator/game_simulator.py`.
+when the bracket is true and 0 when it is not. Equal totals count as ties. When
+`home_unused_outs` is passed, the home team's total in a replay it was tied or
+behind in includes the runs from those extra outs. From `simulator` in
+`Simulator/game_simulator.py`.
 
 ### Three things to know
 
