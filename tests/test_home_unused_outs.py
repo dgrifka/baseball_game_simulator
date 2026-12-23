@@ -11,6 +11,7 @@ import random
 import warnings
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from Simulator import game_simulator, vector_engine
@@ -202,4 +203,69 @@ def test_a_count_that_is_not_zero_to_three_is_refused(scalar, bad, play):
 @both_engines
 def test_a_numpy_integer_works_like_an_int(scalar, play):
     _assert_same_result(play(scalar, N_SIMS_EXACT, home_unused_outs=np.int64(2)),
+                        play(scalar, N_SIMS_EXACT, home_unused_outs=2))
+
+
+# --------------------------------------------------------------------------
+# count_home_unused_outs: reading the number from a game's plays
+# --------------------------------------------------------------------------
+
+def _plays(away_turns, home_turns, last_outs=3):
+    """A play table with two events per half-inning, both in that half's last at-bat."""
+    halves = [(inning, top) for inning in range(1, max(away_turns, home_turns) + 1)
+              for top in (True, False) if inning <= (away_turns if top else home_turns)]
+    rows = [{"atBatIndex": i, "inning": inning, "isTopInning": top,
+             "outs": last_outs if i == len(halves) - 1 else 3}
+            for i, (inning, top) in enumerate(halves) for _ in range(2)]
+    return pd.DataFrame(rows, columns=["atBatIndex", "inning", "isTopInning", "outs"])
+
+
+def _count(plays, home_score, away_score):
+    outs = game_simulator.count_home_unused_outs(plays, home_score, away_score)
+    assert type(outs) is int
+    return outs
+
+
+@pytest.fixture
+def no_warnings():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        yield
+
+
+@pytest.mark.parametrize("name, plays, score, expected", [
+    ("skipped ninth", _plays(9, 8), (4, 2), 3),
+    ("walk-off with nobody out", _plays(9, 9, last_outs=0), (4, 3), 3),
+    ("walk-off with one out", _plays(9, 9, last_outs=1), (4, 3), 2),
+    ("walk-off with two outs", _plays(9, 9, last_outs=2), (4, 3), 1),
+    ("eleventh-inning walk-off with one out", _plays(11, 11, last_outs=1), (6, 5), 2),
+    ("home loss after nine full innings", _plays(9, 9), (2, 5), 0),
+    ("one fewer home turn without a home win", _plays(6, 5), (3, 3), 0),
+    ("home win batting last in six innings", _plays(6, 6, last_outs=1), (3, 2), 0),
+    ("two fewer home turns", _plays(9, 7), (4, 2), 0),
+    ("no plays", _plays(0, 0), (4, 2), 0),
+    ("no inning column", _plays(9, 8).drop(columns="inning"), (4, 2), 0),
+    ("no table", None, (4, 2), 0),
+], ids=lambda value: value if isinstance(value, str) else "")
+def test_unused_outs_by_kind_of_game(name, plays, score, expected, no_warnings):
+    assert _count(plays, *score) == expected
+
+
+@pytest.mark.parametrize("plays", [
+    _plays(9, 9, last_outs=1).query("not (inning == 9 and isTopInning)").pipe(
+        lambda t: pd.concat([t, pd.DataFrame([{"atBatIndex": 99, "inning": 9, "isTopInning": True,
+                                               "outs": 1}])])),
+    _plays(9, 9, last_outs=3),
+    _plays(9, 9, last_outs=1).drop(columns="outs"),
+    _plays(9, 9, last_outs=1).assign(outs=range(36)),
+], ids=["ends in the top half", "three outs already made", "no outs column", "two answers for one play"])
+def test_a_walk_off_that_cannot_be_read_warns_and_counts_zero(plays):
+    with pytest.warns(UserWarning, match="last play"):
+        assert _count(plays, 4, 3) == 0
+
+
+@both_engines
+def test_the_count_goes_straight_into_the_simulator(scalar, play):
+    outs = _count(_plays(9, 9, last_outs=1), 4, 3)
+    _assert_same_result(play(scalar, N_SIMS_EXACT, home_unused_outs=outs),
                         play(scalar, N_SIMS_EXACT, home_unused_outs=2))

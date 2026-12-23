@@ -1016,6 +1016,50 @@ def _seed_scalar_globals(seed):
     np.random.seed(seed)
 
 
+def count_home_unused_outs(plays, home_score, away_score):
+    """
+    Count the outs a winning home team never used, for simulator()'s
+    home_unused_outs.
+
+    A home team that wins without batting in its last turn leaves three. A
+    walk-off, a home win that ends in the bottom of the last inning of a game
+    of nine innings or more, leaves three minus the outs already made. Every
+    other game leaves none.
+
+    Args:
+        plays (pd.DataFrame): one row per event with the columns atBatIndex,
+            inning, isTopInning and outs. The second value get_game_info returns.
+        home_score, away_score (int): the final score.
+
+    Returns:
+        int: 0 to 3. A table that cannot be read gives 0, with a warning when
+            the game looks like a walk-off.
+    """
+    if pd.isna(home_score) or pd.isna(away_score) or home_score <= away_score:
+        return 0
+
+    columns = getattr(plays, "columns", ())
+    if "inning" not in columns or "isTopInning" not in columns:
+        return 0
+    home_turns = plays.loc[plays["isTopInning"].eq(False), "inning"].nunique()
+    away_turns = plays.loc[plays["isTopInning"].eq(True), "inning"].nunique()
+    if away_turns - home_turns == 1:
+        return 3
+    if away_turns != home_turns or away_turns < 9:
+        return 0
+
+    if "atBatIndex" in columns and "outs" in columns:
+        last = plays.loc[plays["atBatIndex"] == plays["atBatIndex"].max(),
+                         ["inning", "isTopInning", "outs"]].drop_duplicates()
+        if len(last) == 1:
+            inning, is_top, outs = last.iloc[0]
+            if not is_top and inning == plays["inning"].max() and outs in (0, 1, 2):
+                return 3 - int(outs)
+    warnings.warn("count_home_unused_outs: the last play of a walk-off could not be read, "
+                  "so no outs are given back")
+    return 0
+
+
 def simulator(num_simulations, home_outcomes, away_outcomes, prob_cache=None,
               seed=None, home_unused_outs=0):
     """
@@ -1038,13 +1082,13 @@ def simulator(num_simulations, home_outcomes, away_outcomes, prob_cache=None,
             leaves the globals alone and draws the Generator seed from the
             global numpy stream, so `np.random.seed(n)` also pins a run.
         home_unused_outs (int, optional): outs the home team never used in the
-            real game, 0 to 3. In each simulation that leaves the home team
-            tied or behind, it bats again from empty bases until it has made
-            this many outs, drawing from its own outcomes with replacement.
-            Those runs are part of the returned home runs and of the three
-            percentages. The draws come after both teams' games, so
-            simulations with the home team ahead are the same as without the
-            argument. 0 (default) gives no outs back.
+            real game, 0 to 3 (see count_home_unused_outs). In each simulation
+            that leaves the home team tied or behind, it bats again from empty
+            bases until it has made this many outs, drawing from its own
+            outcomes with replacement. Those runs are part of the returned home
+            runs and of the three percentages. The draws come after both teams'
+            games, so simulations with the home team ahead are the same as
+            without the argument. 0 (default) gives no outs back.
 
     Returns:
         tuple: (home_runs_array, away_runs_array, home_win_pct, away_win_pct, tie_pct)
