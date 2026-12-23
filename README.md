@@ -258,7 +258,9 @@ A walk-off winner is short the same way, by the outs it never used. `simulator`
 can give those outs back. Pass `home_unused_outs`, and in each replay where the
 home team is tied or behind it bats again from empty bases until that many outs
 are made. `count_home_unused_outs` reads the number from a game's plays. It is
-off unless a caller passes it.
+off unless a caller passes it. The charts posted after a game ends are made
+with it from the 2027 season on, and those posted for earlier seasons were made
+without it.
 
 The replays also score more than the real night did. The Dodgers' most common
 replay total is 9 runs and the Blue Jays' is 7, beside a real 5 to 4.
