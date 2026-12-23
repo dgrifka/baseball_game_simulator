@@ -856,6 +856,74 @@ def simulate_game(outcomes_list, prob_cache):
     return runs
 
 
+# Events one extra turn at bat may use before it is cut off with a warning.
+MAX_EXTRA_EVENTS = 200
+
+
+def simulate_extra_outs(outcomes_list, prob_cache, n_outs):
+    """
+    Simulate one extra turn at bat that ends after a given number of outs.
+
+    The turn starts with empty bases. Each event is drawn from the team's own
+    outcomes with replacement and resolved as in simulate_game.
+
+    Args:
+        outcomes_list (list): List of outcome data
+        prob_cache (dict): Pre-computed probabilities keyed by outcome
+        n_outs (int): Outs to make before the turn ends
+
+    Returns:
+        int: Runs scored before out number n_outs. 0 for an empty list. A turn
+            still short of its outs after MAX_EXTRA_EVENTS events warns and
+            returns the runs so far.
+    """
+    n_outcomes = len(outcomes_list)
+    if n_outcomes == 0:
+        return 0
+
+    outs = 0
+    runs = 0
+    bases = [False, False, False]
+
+    for _ in range(MAX_EXTRA_EVENTS):
+        outcome = outcomes_list[np.random.randint(n_outcomes)]
+
+        if outcome == "strikeout":
+            outs += 1
+        elif outcome == "walk":
+            runs += advance_runner(bases, is_walk=True)
+        elif outcome == "stolen_base":
+            if any(bases):
+                runs += attempt_steal(bases)
+        elif outcome == "pickoff":
+            if any(bases):
+                outs += attempt_pickoff(bases)
+        elif isinstance(outcome, (dict, tuple)):
+            cache_key = _outcome_cache_key(outcome) if isinstance(outcome, dict) else outcome
+            probabilities = prob_cache.get(cache_key)
+            if probabilities is None:
+                continue
+
+            random_value = random.random()
+
+            if random_value < probabilities[0]:
+                outs += 1
+            elif random_value < probabilities[0] + probabilities[1]:
+                runs += advance_runner(bases, 1)
+            elif random_value < probabilities[0] + probabilities[1] + probabilities[2]:
+                runs += advance_runner(bases, 2)
+            elif random_value < probabilities[0] + probabilities[1] + probabilities[2] + probabilities[3]:
+                runs += advance_runner(bases, 3)
+            else:
+                runs += advance_runner(bases, 4)
+
+        if outs == n_outs:
+            return runs
+
+    warnings.warn(f"extra outs: a turn at bat was cut off after {MAX_EXTRA_EVENTS} events")
+    return runs
+
+
 def simulate_game_by_inning(outcomes_with_inning, prob_cache, n_innings):
     """
     Simulate one team's game respecting real innings.
@@ -949,7 +1017,7 @@ def _seed_scalar_globals(seed):
 
 
 def simulator(num_simulations, home_outcomes, away_outcomes, prob_cache=None,
-              seed=None):
+              seed=None, home_unused_outs=0):
     """
     Run multiple game simulations with pre-computed probabilities.
 
@@ -969,10 +1037,27 @@ def simulator(num_simulations, home_outcomes, away_outcomes, prob_cache=None,
             arrays equal (see tests/test_engine_parity.py). None (default)
             leaves the globals alone and draws the Generator seed from the
             global numpy stream, so `np.random.seed(n)` also pins a run.
+        home_unused_outs (int, optional): outs the home team never used in the
+            real game, 0 to 3. In each simulation that leaves the home team
+            tied or behind, it bats again from empty bases until it has made
+            this many outs, drawing from its own outcomes with replacement.
+            Those runs are part of the returned home runs and of the three
+            percentages. The draws come after both teams' games, so
+            simulations with the home team ahead are the same as without the
+            argument. 0 (default) gives no outs back.
 
     Returns:
         tuple: (home_runs_array, away_runs_array, home_win_pct, away_win_pct, tie_pct)
+
+    Raises:
+        ValueError: home_unused_outs is not an integer from 0 to 3.
     """
+    if (isinstance(home_unused_outs, bool)
+            or not isinstance(home_unused_outs, (int, np.integer))
+            or not 0 <= home_unused_outs <= 3):
+        raise ValueError(
+            f"home_unused_outs must be an integer from 0 to 3, got {home_unused_outs!r}")
+
     _seed_scalar_globals(seed)
 
     # Clean up outcomes format
@@ -1008,6 +1093,10 @@ def simulator(num_simulations, home_outcomes, away_outcomes, prob_cache=None,
                       ascii=True):
             home_runs_scored[i] = simulate_game(home_outcomes_clean, prob_cache)
             away_runs_scored[i] = simulate_game(away_outcomes_clean, prob_cache)
+        if home_unused_outs:
+            for i in np.flatnonzero(home_runs_scored <= away_runs_scored):
+                home_runs_scored[i] += simulate_extra_outs(
+                    home_outcomes_clean, prob_cache, home_unused_outs)
     else:
         rng = np.random.default_rng(_draw_rng_seed(seed))
         tables = _get_transition_tables()
@@ -1019,6 +1108,12 @@ def simulator(num_simulations, home_outcomes, away_outcomes, prob_cache=None,
             home_ev, home_cdf, tables, num_simulations, rng).astype(int)
         away_runs_scored = vector_engine.simulate_games_vectorized(
             away_ev, away_cdf, tables, num_simulations, rng).astype(int)
+        if home_unused_outs:
+            needy = np.flatnonzero(home_runs_scored <= away_runs_scored)
+            if needy.size:
+                home_runs_scored[needy] += vector_engine.simulate_extra_outs_vectorized(
+                    home_ev, home_cdf, tables, needy.size, home_unused_outs, rng,
+                    MAX_EXTRA_EVENTS)
 
 
     # Calculate win percentages

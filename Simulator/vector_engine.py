@@ -20,6 +20,8 @@ Design/validation: discussed in the private orchestration repo's documentation â
 table-equivalence tests plus a null-calibrated 200-game replay gate.
 """
 
+import warnings
+
 import numpy as np
 
 # Event codes shared by the translators and the sim loops.
@@ -256,6 +258,72 @@ def simulate_games_vectorized(ev_code, cdf, tables, num_simulations, rng):
                 bases[m] = np.where(hit, nxt, b)
                 runs[m] += np.where(hit, scored, 0).astype(np.int32)
 
+    return runs
+
+
+def simulate_extra_outs_vectorized(ev_code, cdf, tables, num_simulations, n_outs,
+                                   rng, max_events):
+    """Vectorized equivalent of num_simulations calls to simulate_extra_outs().
+
+    Every simulation starts with empty bases and draws its events with
+    replacement until it has made n_outs outs.
+
+    Args:
+        ev_code, cdf: from translate_outcomes().
+        tables: from build_transition_tables().
+        num_simulations (int), n_outs (int), rng (np.random.Generator).
+        max_events (int): events one simulation may use. Simulations still
+            short of their outs then keep the runs so far, with a warning.
+
+    Returns:
+        np.ndarray (num_simulations,) int32 â€” runs per simulated turn.
+    """
+    n_ev = len(ev_code)
+    runs = np.zeros(num_simulations, dtype=np.int32)
+    if n_ev == 0:
+        return runs
+
+    bases = np.zeros(num_simulations, dtype=np.int8)
+    outs = np.zeros(num_simulations, dtype=np.int8)
+
+    det_next, det_runs, det_outs = (tables["DET_NEXT"], tables["DET_RUNS"],
+                                    tables["DET_OUTS"])
+    hit_next, hit_runs = tables["HIT_NEXT"], tables["HIT_RUNS"]
+    branch_p = tables["BRANCH_P"]
+
+    for _ in range(max_events):
+        short = np.flatnonzero(outs < n_outs)      # simulations still batting
+        if short.size == 0:
+            return runs
+        drawn = rng.integers(n_ev, size=num_simulations)[short]
+        ev, b = ev_code[drawn], bases[short]
+
+        # Same two lookups as simulate_games_vectorized: one gather for every
+        # deterministic event, then the batted balls on top.
+        scored = det_runs[ev, b].astype(np.int32)
+        made = det_outs[ev, b]
+        nxt = det_next[ev, b]
+
+        m = ev == EV_BBE
+        k = int(m.sum())
+        if k:
+            u = rng.random(k)
+            cls = (u[:, None] >= cdf[drawn[m]]).sum(axis=1)   # 0=out, 1-4=bases
+            hit = cls > 0
+            b_m = b[m]
+            branch = (rng.random(k) < branch_p[b_m, cls]).astype(np.int8)
+            made[m] = ~hit
+            nxt[m] = np.where(hit, hit_next[branch, b_m, cls], b_m)
+            scored[m] = np.where(hit, hit_runs[branch, b_m, cls], 0)
+
+        runs[short] += scored
+        outs[short] += made
+        bases[short] = nxt
+
+    cut_off = int((outs < n_outs).sum())
+    if cut_off:
+        warnings.warn(f"extra outs: {cut_off} of {num_simulations} turns at bat were "
+                      f"cut off after {max_events} events")
     return runs
 
 
