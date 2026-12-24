@@ -47,3 +47,34 @@ jobs:
         # shipped pickle, and checks scalar/vector engine parity. Runs once per
         # interpreter in the matrix above.
         run: pytest tests/ -q
+
+  text-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # the check reads this change's commits, not only its files
+      - name: Check a pull request
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --json title,body,headRefName > "$RUNNER_TEMP/pr.json"
+          python3 .github/scripts/text_check.py --range "$BASE_SHA..$HEAD_SHA" \
+            --require-commits --pr-json "$RUNNER_TEMP/pr.json"
+      - name: Check a push to main
+        if: github.event_name == 'push'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          python3 .github/scripts/text_check.py --range "$BEFORE_SHA..$AFTER_SHA" \
+            --require-commits --tree "$AFTER_SHA"
