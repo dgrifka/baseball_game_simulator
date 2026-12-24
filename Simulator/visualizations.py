@@ -6,7 +6,8 @@ import matplotlib.patches as patches
 from matplotlib.patches import Polygon
 from scipy.interpolate import griddata
 from matplotlib.colors import to_rgb
-from matplotlib.transforms import Bbox
+from matplotlib.lines import Line2D
+from matplotlib.transforms import Bbox, blended_transform_factory
 import matplotlib.colors as colors
 import pandas as pd
 import numpy as np
@@ -21,7 +22,7 @@ from Simulator.game_simulator import prepare_batted_ball_features
 from Simulator.style import (
     PALETTE, apply_base_style, get_team_color, lighten, darken,
     stamp_header, title_axes, draw_title_block, draw_game_header, finalize,
-    heading_font, place_mark, _line_ems,
+    heading_font, place_mark, _line_ems, GAME_BAND_SHARE,
 )
 from matplotlib.offsetbox import (
     AnnotationBbox, DrawingArea, HPacker, OffsetImage, TextArea, VPacker,
@@ -33,6 +34,7 @@ from io import BytesIO
 from PIL import Image, ImageEnhance
 import functools
 import os
+from numbers import Real
 
 # Resolve paths relative to the repo root (parent of Simulator/)
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1059,15 +1061,257 @@ def create_enhanced_cell_styles_with_logos(table, df, team_color_map):
             xba_cell.get_text().set_color('#1A4F8B')
 
 
+# The player contributions chart, laid out in inches so that every game's image
+# is the same size. The saved image is the content plus finalize()'s padding.
+_PLAYERS_W, _PLAYERS_MARGIN = 12.0, 0.36
+_PLAYERS_SAVED_W = _PLAYERS_W - 2 * _PLAYERS_MARGIN + 0.2
+_PLAYERS_LEFT = 0.54                 # titles and pictures, level with the header's text
+_PLAYERS_MARK_W, _PLAYERS_MARK_H = 0.44, 0.35     # a row's photo or logo fits in this
+_PLAYERS_NAME_X, _PLAYERS_NAME_W = 1.12, 2.25
+_PLAYERS_STAT_X = 4.02               # right edge of "16 BF"
+_PLAYERS_BARS = (4.16, 11.46)        # left and right edge of the bars and their values
+_PLAYERS_VALUE_W = 0.80              # room for a value past the end of a bar
+_PLAYERS_ROW_H = 0.42
+_PLAYERS_HITTERS, _PLAYERS_PITCHERS = 12, 10      # rows each panel has room for
+_PLAYERS_NAME_PT, _PLAYERS_VALUE_PT, _PLAYERS_TEXT_PT = 14, 14, 13
+
+
+def _checked_rates(rates):
+    """``rates`` when both of its numbers can be used, otherwise None."""
+    if rates is None:
+        return None
+    try:
+        good = all(isinstance(rates[role], Real) and np.isfinite(rates[role])
+                   and rates[role] > 0 for role in ('starter', 'reliever'))
+    except (KeyError, TypeError):
+        good = False
+    if good:
+        return rates
+    print("Warning: replacement_rates needs a positive 'starter' and 'reliever' "
+          "number; drawing bases allowed instead")
+    return None
+
+
+def _bases_saved(pitcher, rates, starter_min_batters):
+    """What a replacement allows to as many batters, minus what he allowed."""
+    role = 'starter' if pitcher['bf'] >= starter_min_batters else 'reliever'
+    return rates[role] * pitcher['bf'] - pitcher['total']
+
+
+def _rank_by_bases_saved(pitchers, rates, starter_min_batters,
+                         limit=_PLAYERS_PITCHERS):
+    """The pitchers to draw, best first, each with its ``'saved'`` added.
+
+    Past ``limit`` the largest values in either direction stay, so a costly
+    outing is never the one left out. A tie goes to the pitcher who faced more
+    batters, then to the name.
+    """
+    scored = [(key, {**p, 'saved': _bases_saved(p, rates, starter_min_batters)})
+              for key, p in pitchers.items()]
+
+    def then(entry):
+        (name, _), pitcher = entry
+        return -pitcher['bf'], name
+
+    kept = sorted(scored, key=lambda e: (-abs(e[1]['saved']), *then(e)))[:limit]
+    return sorted(kept, key=lambda e: (-e[1]['saved'], *then(e)))
+
+
+def _signed_bases(value):
+    """'+2.6', '-2.0', or '0.0' for anything that rounds to zero."""
+    text = f'{value:+.1f}'
+    return '0.0' if float(text) == 0 else text
+
+
+def _row_name(full_name):
+    """'B. Snell'. Too wide for its column, it loses the initial, then letters."""
+    def fits(text):
+        return _line_ems(text) * _PLAYERS_NAME_PT / 72 <= _PLAYERS_NAME_W
+
+    first, _, rest = full_name.strip().partition(' ')
+    if not rest:
+        rest = first
+    elif fits(f'{first[0]}. {rest}'):
+        return f'{first[0]}. {rest}'
+    if fits(rest):
+        return rest
+    while not fits(rest + '...'):
+        rest = rest[:-1]
+    return rest.rstrip(' -.') + '...'
+
+
+def _round_photo(photo, side=160):
+    """A photo's middle square, cut to a circle. Clear pixels stay clear."""
+    h, w = photo.shape[:2]
+    edge = min(h, w)
+    top, left = (h - edge) // 2, (w - edge) // 2
+    square = Image.fromarray(photo[top:top + edge, left:left + edge]).convert('RGBA')
+    rgba = np.array(square.resize((side, side), Image.LANCZOS))
+    y, x = np.ogrid[:side, :side]
+    center = (side - 1) / 2
+    inside = np.clip(side / 2 - np.hypot(x - center, y - center) + 0.5, 0, 1)
+    rgba[..., 3] = (rgba[..., 3] * inside).astype(np.uint8)
+    return rgba
+
+
+def _shrink_mark(mark, height):
+    """The picture at ``height`` pixels, or as it is when it is no taller.
+
+    matplotlib shrinks a picture by skipping pixels, which leaves ragged edges.
+    """
+    h, w = mark.shape[:2]
+    if h <= height:
+        return mark
+    size = (max(1, round(w * height / h)), height)
+    return np.asarray(Image.fromarray(mark).resize(size, Image.LANCZOS))
+
+
+def _player_photo(name, player_id_map, player_photos):
+    """The player's photo as a circle, or None.
+
+    With ``player_photos`` nothing is loaded: a player has a photo there or none.
+    """
+    player_id = (player_id_map or {}).get(name)
+    if player_id is None:
+        return None
+    if player_photos is None:
+        photo = _load_headshot(player_id)
+    else:
+        photo = player_photos.get(player_id)
+    if photo is None:
+        return None
+    try:
+        return _round_photo(np.asarray(photo))
+    except Exception as e:
+        print(f"Could not use the photo of {name}: {e}")
+        return None
+
+
+def _players_panel(fig, label, y0, n_rows, zero_in, per_base):
+    """Axes for one panel's bars. x is in bases, and row 0 is the top row.
+
+    ``zero_in`` is where zero sits, in inches from the left edge of the bars,
+    and ``per_base`` is the length of one base in inches.
+    """
+    fig_w, fig_h = fig.get_size_inches()
+    left, right = _PLAYERS_BARS
+    ax = fig.add_axes([left / fig_w, y0 / fig_h, (right - left) / fig_w,
+                       n_rows * _PLAYERS_ROW_H / fig_h], label=label)
+    ax.set_xlim(-zero_in / per_base, (right - left - zero_in) / per_base)
+    ax.set_ylim(n_rows - 0.5, -0.5)
+    ax.axis('off')
+    return ax
+
+
+def _draw_player_rows(ax, entries, unit, logos, photo_of):
+    """One row per player: picture, name, batters, bar, and the value once.
+
+    An entry with ``'saved'`` gets one bar from zero in either direction. Any
+    other gets its batted balls and its walks end to end, each with its own
+    number inside when the player has both and the number fits.
+    """
+    fig = ax.figure
+    fig_w = fig.get_size_inches()[0]
+    renderer = fig.canvas.get_renderer()
+    across = blended_transform_factory(fig.transFigure, ax.transData)
+    ink, gap = PALETTE['text'], 5             # points from a bar to its value
+
+    for row, ((name, team), stats) in enumerate(entries):
+        photo = photo_of(name)
+        mark = logos.get(team) if photo is None else photo
+        if mark is not None:
+            h, w = mark.shape[:2]
+            height = min(_PLAYERS_MARK_H, _PLAYERS_MARK_W * h / w)
+            place_mark(ax, _shrink_mark(mark, round(height * 200)),      # 200: the save's dpi
+                       ((_PLAYERS_LEFT + _PLAYERS_MARK_W / 2) / fig_w, row),
+                       height * fig.dpi, disc=False, xycoords=across)
+        ax.text(_PLAYERS_NAME_X / fig_w, row, _row_name(name), transform=across,
+                ha='left', va='center', fontsize=_PLAYERS_NAME_PT, color=ink)
+        ax.text(_PLAYERS_STAT_X / fig_w, row, f"{stats[unit.lower()]} {unit}",
+                transform=across, ha='right', va='center',
+                fontsize=_PLAYERS_TEXT_PT, color=PALETTE['text_muted'])
+
+        color = get_team_color(team_colors, team)
+        if 'saved' in stats:
+            end = stats['saved']
+            value = _signed_bases(end)
+            ax.barh(row, end, height=0.72, color=color, linewidth=0)
+        else:
+            end = stats['total']
+            value = f'{end:.1f}'
+            contact, walks = stats['batted_balls'], stats['walks']
+            parts = [(0, contact, color, f'{contact:.1f}'),
+                     (contact, walks, lighten(color, 0.5), f'{walks:.0f}')]
+            for start, length, fill, number in parts:
+                ax.barh(row, length, left=start, height=0.72, color=fill,
+                        edgecolor=PALETTE['bg'], linewidth=0.6)
+                if not (contact > 0 and walks > 0):
+                    continue
+                text = ax.text(start + length / 2, row, number, ha='center',
+                               va='center', fontsize=_PLAYERS_TEXT_PT,
+                               fontweight='bold', color=_contrast_text(fill))
+                x0, x1 = ax.transData.transform([(start, row), (start + length, row)])[:, 0]
+                if text.get_window_extent(renderer).width + 0.12 * fig.dpi > x1 - x0:
+                    text.remove()
+        worse = value.startswith('-')
+        ax.annotate(value, (end if worse else max(end, 0), row),
+                    xytext=(-gap if worse else gap, 0), textcoords='offset points',
+                    ha='right' if worse else 'left', va='center',
+                    fontsize=_PLAYERS_VALUE_PT, fontweight='bold', color=ink)
+
+    ax.plot([0, 0], [-0.5, len(entries) - 0.5], color=PALETTE['spine'],
+            linewidth=1.5, zorder=4, clip_on=False)
+
+
+def _draw_players_legend(fig, y, teams):
+    """What a bar's two shades mean, in both teams' colors, on one line."""
+    fig_w, fig_h = fig.get_size_inches()
+    x, width, height = _PLAYERS_LEFT, 0.17, 0.17
+    colors_of = [get_team_color(team_colors, team) for team in teams]
+    for label, amount in (('Batted balls (estimated bases)', 0),
+                          ('Walks and hit-by-pitches (1 base each)', 0.5)):
+        for color in colors_of:
+            fig.add_artist(Rectangle((x / fig_w, (y - height / 2) / fig_h),
+                                     width / fig_w, height / fig_h,
+                                     transform=fig.transFigure, linewidth=0,
+                                     facecolor=lighten(color, amount)))
+            x += width
+        x += 0.10
+        fig.text(x / fig_w, y / fig_h, label, ha='left', va='center',
+                 fontsize=_PLAYERS_TEXT_PT, color=PALETTE['text'])
+        x += _line_ems(label) * _PLAYERS_TEXT_PT / 72 + 0.45
+
+
 def player_contribution_chart(home_outcomes, away_outcomes, home_team, away_team,
                              home_score, away_score, home_win_percentage, away_win_percentage,
                              tie_percentage, mlb_team_logos, formatted_date, images_dir="images",
-                             player_id_map=None, precomputed_home=None, precomputed_away=None):
+                             player_id_map=None, precomputed_home=None, precomputed_away=None,
+                             replacement_rates=None, starter_min_batters=15,
+                             player_photos=None):
     """
-    Creates a two-panel horizontal bar chart:
-      Top: hitter contributions (batted balls + walks) with PA counts.
-      Bottom: pitcher bases allowed with BF counts, on its own x-axis scale.
-    Uses player headshots when player_id_map is provided.
+    Which hitters and which pitchers helped their team most, best on top.
+
+    The top panel is the twelve hitters with the most estimated bases, split
+    into batted balls and walks (one base each, hit-by-pitches included). The
+    bottom panel is up to ten pitchers. One base is the same length in both,
+    and the image is the same size for every game.
+
+    With ``replacement_rates`` the pitchers are ranked by bases saved: the rate
+    times the batters faced, minus the estimated bases allowed. Bars run right
+    of zero for bases saved and left for worse than a replacement. Without it
+    the panel is the ten who allowed the most estimated bases.
+
+    Args:
+        player_id_map: Player name to player id, for the photos
+        precomputed_home, precomputed_away: play_id to estimated bases. A ball
+            that is not in there is priced with the model.
+        replacement_rates: {'starter': x, 'reliever': y}, the estimated bases a
+            replacement pitcher allows per batter faced
+        starter_min_batters: Batters faced from which a pitcher is held to the
+            starter rate
+        player_photos: Player id to an RGBA array of any size. When it is given,
+            no photo is loaded here, and a player without one gets the team's
+            logo. When it is None, the photos in player_id_map are downloaded.
     """
     apply_base_style()
 
@@ -1145,197 +1389,87 @@ def player_contribution_chart(home_outcomes, away_outcomes, home_team, away_team
                 except Exception as e:
                     print(f"Error calculating estimated bases for {player_name}: {e}")
 
-    sorted_hitters = sorted(player_contributions.items(), key=lambda x: x[1]['total'], reverse=True)[:12]
-    sorted_pitchers = sorted(pitcher_contributions.items(), key=lambda x: x[1]['total'], reverse=True)[:10]
-
+    sorted_hitters = sorted(player_contributions.items(), key=lambda x: x[1]['total'],
+                            reverse=True)[:_PLAYERS_HITTERS]
     if not sorted_hitters:
         print("No player contributions found")
         return
 
-    n_hitters = len(sorted_hitters)
-    n_pitchers = len(sorted_pitchers)
-    has_pitchers = n_pitchers > 0
-
-    # Pre-load headshots
-    if player_id_map:
-        all_names = set()
-        for (name, _), _ in sorted_hitters:
-            all_names.add(name)
-        for (name, _), _ in sorted_pitchers:
-            all_names.add(name)
-        for name in all_names:
-            pid = player_id_map.get(name)
-            if pid is not None:
-                _load_headshot(pid)
-
-    # ------- Figure with two independent axes -------
-    # Add ~1.5" of vertical headroom for the header.
-    if has_pitchers:
-        fig, (ax_hit, ax_pitch) = plt.subplots(
-            2, 1, figsize=(14, max(11.5, (n_hitters + n_pitchers) * 0.52 + 4.5)),
-            dpi=150,
-            gridspec_kw={'height_ratios': [n_hitters, n_pitchers], 'hspace': 0.30},
-        )
+    rates = _checked_rates(replacement_rates)
+    if rates:
+        pitchers = _rank_by_bases_saved(pitcher_contributions, rates, starter_min_batters)
+        ends = [p['saved'] for _, p in pitchers]
     else:
-        fig, ax_hit = plt.subplots(figsize=(14, max(9.5, n_hitters * 0.52 + 4.5)), dpi=150)
-        ax_pitch = None
-    try:
+        pitchers = sorted(pitcher_contributions.items(), key=lambda x: x[1]['total'],
+                          reverse=True)[:_PLAYERS_PITCHERS]
+        ends = [p['total'] for _, p in pitchers]
 
+    # One length per base for both panels, the longest that leaves room for the
+    # values: past the right end of the bars, and past the left end when a
+    # pitcher was worse than a replacement.
+    bars_w = _PLAYERS_BARS[1] - _PLAYERS_BARS[0]
+    best, worst = max([0, *ends]), -min([0, *ends])
+    left_pad = _PLAYERS_VALUE_W if worst else 0
+    per_base = min(
+        (bars_w - _PLAYERS_VALUE_W) / max(sorted_hitters[0][1]['total'], 1),
+        (bars_w - _PLAYERS_VALUE_W - left_pad) / max(best + worst, 1))
+
+    # ------- Heights in inches, from the bottom up -------
+    hit_rows_h = _PLAYERS_HITTERS * _PLAYERS_ROW_H
+    pitch_rows_h = _PLAYERS_PITCHERS * _PLAYERS_ROW_H
+    pitch_y = 0.14
+    pitch_title_y = pitch_y + pitch_rows_h + 0.62
+    rule_y = pitch_title_y + 0.42 if pitchers else 0.10
+    hit_y = rule_y + 0.18
+    hit_title_y = hit_y + hit_rows_h + 0.62
+    band_h = GAME_BAND_SHARE * _PLAYERS_SAVED_W
+    fig_w, fig_h = _PLAYERS_W, hit_title_y + 0.42 + band_h
+
+    fig = plt.figure(figsize=(fig_w, fig_h), dpi=150)
+    try:
         fig.patch.set_facecolor(PALETTE['bg'])
-        # The header comes first: the panels take the height it leaves.
-        # width_in is the saved width, a little under the figure's 14 in.
-        band_bottom = draw_game_header(
+        draw_game_header(
             fig, 'Who contributed most?',
             _result_lines(away_team, away_score, home_team, home_score,
                           formatted_date, percentages),
             logo=_watermark_logo_rgba(), handle=WATERMARK_HANDLE,
-            site=WATERMARK_SITE, width_in=13.1)
-        fig.subplots_adjust(top=band_bottom - 0.035)
+            site=WATERMARK_SITE, width_in=_PLAYERS_SAVED_W)
 
-        # ------- Helper: draw one section -------
-        def _draw_section(ax, entries, stat_key):
-            """stat_key: 'pa' for hitters, 'bf' for pitchers."""
-            from matplotlib.transforms import blended_transform_factory
+        def heading(y, text):
+            fig.text(_PLAYERS_LEFT / fig_w, y / fig_h, text, ha='left', va='center',
+                     fontsize=18, fontweight='bold', color=PALETTE['text'],
+                     fontfamily=heading_font())
 
-            labels = []
-            bb_vals = []
-            walk_vals = []
-            tc_list = []
-            wc_list = []
-            stat_vals = []
+        # A line across the whole content. It also holds the image's width.
+        fig.add_artist(Line2D([_PLAYERS_MARGIN / fig_w, 1 - _PLAYERS_MARGIN / fig_w],
+                              [rule_y / fig_h] * 2, transform=fig.transFigure,
+                              color=PALETTE['grid'], linewidth=1.5,
+                              solid_capstyle='butt'))
 
-            for (pname, tname), contribs in entries:
-                name_parts = pname.split()
-                if len(name_parts) >= 2:
-                    fmt = f"{name_parts[0][0]}. {' '.join(name_parts[1:])}"
-                else:
-                    fmt = pname
-                labels.append(fmt)
-                bb_vals.append(contribs['batted_balls'])
-                walk_vals.append(contribs['walks'])
-                stat_vals.append(contribs[stat_key])
+        logos = {team: _row_logo(team) for team in (away_team, home_team)}
 
-                team_color = get_team_color(team_colors, tname)
-                tc_list.append(team_color)
-                wc_list.append(lighten(team_color, 0.5))
+        def photo_of(name):
+            return _player_photo(name, player_id_map, player_photos)
 
-            y_positions = np.arange(len(entries))
-            ax.set_facecolor(PALETTE['bg'])
-            ax.barh(y_positions, bb_vals, color=tc_list,
-                    edgecolor=PALETTE['bg'], linewidth=0.6)
-            ax.barh(y_positions, walk_vals, left=bb_vals, color=wc_list,
-                    edgecolor=PALETTE['bg'], linewidth=0.6)
+        heading(hit_title_y, 'Hitting: estimated bases')
+        _draw_players_legend(fig, hit_title_y - 0.36, (away_team, home_team))
+        _draw_player_rows(
+            _players_panel(fig, 'hitting', hit_y, _PLAYERS_HITTERS, 0, per_base),
+            sorted_hitters, 'PA', logos, photo_of)
 
-            # Use blended transform: x in axes fraction (0-1), y in data coords
-            # This keeps name/headshot spacing identical regardless of x-axis scale
-            trans = blended_transform_factory(ax.transAxes, ax.transData)
-
-            # Fixed x positions (axes fraction) — consistent across both panels
-            headshot_x = -0.015   # just left of y-axis
-            name_x = -0.055      # left of headshot
-
-            stat_label = 'PA' if stat_key == 'pa' else 'BF'
-            for idx, ((pname, tname), _) in enumerate(entries):
-                # Headshot / logo
-                placed = False
-                if player_id_map:
-                    pid = player_id_map.get(pname)
-                    if pid is not None:
-                        headshot_data = _load_headshot(pid)
-                        if headshot_data is not None:
-                            headshot_img = OffsetImage(headshot_data, zoom=0.38)
-                            ab = AnnotationBbox(headshot_img, (headshot_x, idx),
-                                               frameon=False, xycoords=trans,
-                                               box_alignment=(1, 0.5))
-                            ax.add_artist(ab)
-                            placed = True
-                if not placed:
-                    logo_url = get_team_logo(tname, mlb_team_logos)
-                    if logo_url:
-                        try:
-                            img_obj = getImage(logo_url, zoom=0.4, size=(30, 30), alpha=1.0)
-                            if img_obj:
-                                ab = AnnotationBbox(img_obj, (headshot_x, idx),
-                                                  frameon=False, xycoords=trans,
-                                                  box_alignment=(1, 0.5))
-                                ax.add_artist(ab)
-                        except Exception:
-                            pass
-
-                # Name label with PA/BF count
-                display_name = f"{labels[idx]}  ({stat_vals[idx]} {stat_label})"
-                ax.text(name_x, idx, display_name, ha='right', va='center',
-                        fontsize=11, color=PALETTE['text'], transform=trans)
-
-            # x limit is needed before the labels so the total label's offset
-            # can be expressed as a fraction of the axis rather than in data
-            # units (the two panels are on very different scales).
-            max_val = max(bb + w for bb, w in zip(bb_vals, walk_vals)) if bb_vals else 1
-            x_max = max_val * 1.18
-
-            # Value labels on bars
-            for idx, (bb, w) in enumerate(zip(bb_vals, walk_vals)):
-                if bb > 0.5:
-                    ax.text(bb/2, idx, f'{bb:.1f}', ha='center', va='center',
-                           fontsize=10, color='white', fontweight='bold')
-                if w > 0.5:
-                    # The walk segment is a lightened team color and can be
-                    # pale enough that white text on it is unreadable.
-                    ax.text(bb + w/2, idx, f'{w:.0f}', ha='center', va='center',
-                           fontsize=10, fontweight='bold',
-                           color=_contrast_text(wc_list[idx]))
-                total = bb + w
-                # Blended transform: x as a fraction of the axis, so the gap
-                # between a bar and its total is identical on both panels.
-                ax.text(total / x_max + 0.008, idx, f'{total:.1f}',
-                       ha='left', va='center', transform=trans,
-                       fontsize=11, color=PALETTE['text'], fontweight='bold')
-
-            # Styling
-            ax.set_yticks(y_positions)
-            ax.set_yticklabels([''] * len(entries))
-            ax.invert_yaxis()
-            ax.spines['top'].set_visible(False)
-            ax.spines['right'].set_visible(False)
-            ax.spines['left'].set_color(PALETTE['spine'])
-            ax.spines['bottom'].set_color(PALETTE['spine'])
-            ax.grid(axis='x', alpha=0.5, linestyle='--', color=PALETTE['grid'])
-            ax.set_axisbelow(True)
-
-            ax.set_xlim(0, x_max)
-
-            # Track per-section colors for the legend (representative pair)
-            return tc_list[0] if tc_list else PALETTE['text'], wc_list[0] if wc_list else PALETTE['text_muted']
-
-        # ------- Draw hitter section -------
-        rep_bb_color, rep_walk_color = _draw_section(ax_hit, sorted_hitters, 'pa')
-        ax_hit.set_xlabel('Estimated Total Bases', fontsize=12, labelpad=8,
-                          color=PALETTE['text'])
-
-        ax_hit.set_title('Hitting  —  Estimated Bases', fontsize=13, fontweight='bold',
-                        loc='left', color=PALETTE['text_muted'], pad=8,
-                        fontfamily=heading_font())
-
-        # ------- Draw pitcher section -------
-        if has_pitchers and ax_pitch is not None:
-            _draw_section(ax_pitch, sorted_pitchers, 'bf')
-            ax_pitch.set_xlabel('Estimated Total Bases Allowed', fontsize=12, labelpad=8,
-                                color=PALETTE['text'])
-            ax_pitch.set_title('Pitching  —  Bases Allowed  (different scale)',
-                              fontsize=13, fontweight='bold', loc='left',
-                              color=PALETTE['text_muted'], pad=8,
-                              fontfamily=heading_font())
-
-        # Legend swatches use the first hitter's actual team-color pair so the
-        # legend reflects the bars rather than generic greys.
-        legend_patches = [
-            patches.Patch(facecolor=rep_bb_color, edgecolor='none',
-                          label='Batted Balls (estimated bases)'),
-            patches.Patch(facecolor=rep_walk_color, edgecolor='none',
-                          label='Walks (1 base each)'),
-        ]
-        ax_hit.legend(handles=legend_patches, loc='lower right', fontsize=10,
-                     frameon=False)
+        if pitchers:
+            heading(pitch_title_y, 'Pitching: bases saved vs a replacement arm'
+                    if rates else 'Pitching: bases allowed')
+            if rates:
+                fig.text(_PLAYERS_LEFT / fig_w, (pitch_title_y - 0.36) / fig_h,
+                         'Bases saved: what a replacement pitcher would have allowed '
+                         'to the same batters, minus what this pitcher allowed.',
+                         ha='left', va='center', fontsize=_PLAYERS_TEXT_PT,
+                         color=PALETTE['text_muted'])
+            _draw_player_rows(
+                _players_panel(fig, 'pitching', pitch_y, _PLAYERS_PITCHERS,
+                               left_pad + worst * per_base, per_base),
+                pitchers, 'BF', logos, photo_of)
 
         filepath = _out_path(images_dir, away_team, home_team,
                              away_score, home_score, percentages,
