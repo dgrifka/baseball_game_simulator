@@ -14,15 +14,15 @@ import numpy as np
 import joblib
 
 from Simulator.constants import (
-    team_colors,
+    team_colors, mlb_team_logos,
     STADIUM_DIMENSIONS, DEFAULT_STADIUM_DIMENSIONS, FEET_TO_PLOT,
     TEAM_LOGO_MAP, TEAM_DISPLAY_MAP
 )
 from Simulator.game_simulator import prepare_batted_ball_features
 from Simulator.style import (
-    PALETTE, apply_base_style, get_team_color, lighten, darken,
+    PALETTE, apply_base_style, get_team_color, lighten,
     stamp_header, title_axes, draw_title_block, draw_game_header, finalize,
-    heading_font,
+    heading_font, place_mark,
 )
 from matplotlib.offsetbox import OffsetImage, AnnotationBbox
 import requests
@@ -610,44 +610,156 @@ def la_ev_graph(home_outcomes, away_outcomes, away_estimated_total_bases, home_e
         plt.close(fig)
 
 
+# The run chart's bars: 0 to 9 runs, then one bar for 10 or more.
+_RUN_LABELS = [*map(str, range(10)), '10+']
+_BAR_WIDTH = 0.82            # of the space between two run totals
+_STUB = 0.5                  # height of the solid bar for "under 1"
+_ROW_NAME_MAX_IN = 1.85      # widest team name beside a row
+_ROW_LOGO_IN = 0.80          # height of the logo above it
+
+
+def _run_counts(runs):
+    """How many simulated games ended on 0, 1, ... 9 runs, then 10 or more."""
+    last = len(_RUN_LABELS) - 1
+    slots = np.minimum(np.asarray(runs).astype(int), last)
+    return np.bincount(slots, minlength=last + 1)
+
+
+def _games_of_100(runs):
+    """``_run_counts`` as 11 whole numbers that add up to 100.
+
+    Every share is rounded down, then the units left over go one each to the
+    shares that lost the largest fraction. The lower run total wins a tie.
+    """
+    counts = _run_counts(runs)
+    games, lost = np.divmod(counts * 100, counts.sum())
+    largest_first = np.argsort(-lost, kind='stable')
+    games[largest_first[:100 - games.sum()]] += 1
+    return games.tolist()
+
+
+def _row_logo(team):
+    """A team's logo with its blank margin cropped off, or None without one."""
+    url = get_team_logo(team, mlb_team_logos)
+    image = getImage(url, size=(300, 300), alpha=1.0) if url else None
+    if image is None:
+        return None
+    rgba = np.asarray(image.get_data())
+    rows, cols = np.nonzero(rgba[..., 3])
+    return rgba[rows.min():rows.max() + 1, cols.min():cols.max() + 1]
+
+
+def _draw_row_label(ax, team, score, x):
+    """The team's logo, name and actual score, stacked left of its row of bars.
+
+    ``x`` is the stack's left edge in inches. The stack is centered on the
+    row, with or without a logo. A name wider than ``_ROW_NAME_MAX_IN`` goes
+    on two lines, and one that is still too wide uses its short form.
+    """
+    fig = ax.figure
+    fig_w, fig_h = fig.get_size_inches()
+
+    def put(text, **font):
+        return ax.text(x / fig_w, 0, text, transform=fig.transFigure,
+                       ha='left', va='bottom', color=PALETTE['text'], **font)
+
+    def size_in(text):
+        box = text.get_window_extent(fig.canvas.get_renderer())
+        return box.width / fig.dpi, box.height / fig.dpi
+
+    label = put(team, fontsize=22, fontweight='bold', linespacing=1.0)
+
+    def width_in(name):
+        label.set_text(name)
+        return size_in(label)[0]
+
+    name = team
+    if width_in(name) > _ROW_NAME_MAX_IN and ' ' in name:
+        words = name.split(' ')
+        wrapped = min((' '.join(words[:i]) + '\n' + ' '.join(words[i:])
+                       for i in range(1, len(words))), key=width_in)
+        name = (wrapped if width_in(wrapped) <= _ROW_NAME_MAX_IN
+                else SHORT_NAMES.get(name, wrapped))
+    label.set_text(name)
+    score = int(score)
+    actual = put(f"Actual: {score} run{'' if score == 1 else 's'}", fontsize=15)
+    logo = _row_logo(team)
+
+    actual_h, name_h = size_in(actual)[1], size_in(label)[1]
+    text_gap, logo_gap = 0.07, 0.14
+    stack_h = actual_h + text_gap + name_h
+    if logo is not None:
+        stack_h += logo_gap + _ROW_LOGO_IN
+    row = ax.get_position()
+    y = (row.y0 + row.y1) / 2 * fig_h - stack_h / 2
+    actual.set_y(y / fig_h)
+    y += actual_h + text_gap
+    label.set_y(y / fig_h)
+    if logo is not None:
+        y += name_h + logo_gap + _ROW_LOGO_IN / 2
+        half_w = _ROW_LOGO_IN * logo.shape[1] / logo.shape[0] / 2
+        # No disc: it would reach left of the name and widen the saved image.
+        place_mark(ax, logo, ((x + half_w) / fig_w, y / fig_h),
+                   _ROW_LOGO_IN * fig.dpi, disc=False, xycoords=fig.transFigure)
+
+
+def _draw_count(ax, slot, height, number, bar_color):
+    """Write ``number`` over "of 100" inside the solid bar, or just above it.
+
+    The two lines go inside when they fit with a small margin. ``height`` is
+    the bar's height, and the row's limits must already be set.
+    """
+    fig = ax.figure
+    size = 22 if number.isdigit() else 14     # "under 1" has to clear its neighbors
+    lines = [ax.annotate(text, (slot, height), xytext=(0, 0),
+                         textcoords='offset points', ha='center', va='bottom',
+                         zorder=5, **font)
+             for text, font in ((number, dict(fontsize=size, fontweight='bold')),
+                                ('of 100', dict(fontsize=13)))]
+    renderer = fig.canvas.get_renderer()
+    boxes = [line.get_window_extent(renderer) for line in lines]
+    to_pt = 72 / fig.dpi
+    text_w = max(box.width for box in boxes) * to_pt
+    number_h, unit_h = (box.height * to_pt for box in boxes)
+    half = _BAR_WIDTH / 2
+    (left, foot), (right, top) = ax.transData.transform(
+        [(slot - half, 0), (slot + half, height)])
+
+    gap, leading = 5, 1
+    text_h = number_h + leading + unit_h
+    fits = (text_w + 3 <= (right - left) * to_pt
+            and text_h + 2 * gap <= (top - foot) * to_pt)
+    bottom = -(gap + text_h) if fits else gap
+    ink = _contrast_text(bar_color) if fits else PALETTE['text']
+    for line, y in zip(lines, (bottom + unit_h + leading, bottom)):
+        line.set_position((0, y))
+        line.set_color(ink)
+
+
 def run_dist(num_simulations, home_runs_scored, away_runs_scored, home_team, away_team,
              home_score, away_score, home_win_percentage, away_win_percentage, tie_percentage,
              formatted_date, images_dir="images"):
-    """Histogram of simulated run distributions for both teams.
+    """How often each team scored each number of runs in the simulated games.
 
-    Solid filled bars at moderate alpha so individual run-totals stay
-    legible (no hatches). If the two teams' primary colors are too
-    similar, the away team falls back to its secondary color so the
-    histograms remain distinguishable. Score badges (dashed vline +
-    rounded label) call out the actual outcome, and a bottom-right
-    inline note states the leader's win share.
+    One row of bars per team, the visitor on top, on one shared run axis from
+    0 to "10+". Bar heights are out of 100 simulated games, rounded so each
+    row adds up to 100. The bar at the team's actual score is solid and is the
+    only one with a number on it; the other bars are pale. An actual score
+    that came up in fewer than 0.5 of every 100 games, or whose count rounds
+    to 0, gets a short solid bar that reads "under 1". Left of each row are
+    the team's logo, its name and its actual score; a logo that cannot be
+    loaded is left out.
+
+    ``home_runs_scored`` and ``away_runs_scored`` hold one run total per
+    simulated game. The footer counts those, so ``num_simulations`` is not
+    read; it stays in the signature for existing callers.
     """
     apply_base_style()
 
     percentages = _pcts(away_win_percentage, home_win_percentage, tie_percentage)
-
-    home_runs_scored = np.asarray(home_runs_scored)
-    away_runs_scored = np.asarray(away_runs_scored)
-    max_runs = int(max(home_runs_scored.max(), away_runs_scored.max()))
-    bins = np.arange(max_runs + 2) - 0.5  # bars centered on integer runs
-
-    home_color = get_team_color(team_colors, home_team, idx=0)
-    away_color = get_team_color(team_colors, away_team, idx=0)
-
-    # If the two team primaries are too close, darken the away team's
-    # primary to keep the bars distinguishable. Darkening rather than
-    # lightening: lightening pushes the color toward the cream background,
-    # which washes a pale primary out entirely. (Some teams' secondary
-    # entries in team_colors aren't valid hex strings, so we don't rely
-    # on them here.)
-    def _color_distance(c1, c2):
-        r1, g1, b1 = to_rgb(c1)
-        r2, g2, b2 = to_rgb(c2)
-        return ((r1 - r2) ** 2 + (g1 - g2) ** 2 + (b1 - b2) ** 2) ** 0.5
-
-    if _color_distance(home_color, away_color) < 0.20:
-        r, g, b = darken(away_color, 0.45)
-        away_color = colors.to_hex((r, g, b))
+    teams = [(away_team, away_score, away_runs_scored),
+             (home_team, home_score, home_runs_scored)]
+    peak = max(max(_games_of_100(runs)) for _, _, runs in teams)
 
     fig = plt.figure(figsize=(12, 8.5), dpi=150)
     try:
@@ -660,79 +772,75 @@ def run_dist(num_simulations, home_runs_scored, away_runs_scored, home_team, awa
                           formatted_date, percentages),
             logo=_watermark_logo_rgba(), handle=WATERMARK_HANDLE,
             site=WATERMARK_SITE, width_in=11.4)
-        ax = fig.add_axes([0.08, 0.10, 0.88, band_bottom - 0.05 - 0.10])
-        ax.set_facecolor(PALETTE['bg'])
 
-        # Histograms — solid fills, thin matching edges (no hatches).
-        home_counts, _, home_patches = ax.hist(
-            home_runs_scored, bins=bins, color=home_color, alpha=0.78,
-            edgecolor=home_color, linewidth=0.8, label=home_team, zorder=3,
-        )
-        away_counts, _, away_patches = ax.hist(
-            away_runs_scored, bins=bins, color=away_color, alpha=0.55,
-            edgecolor=away_color, linewidth=0.8, label=away_team, zorder=2,
-        )
+        # Two equal rows between the header and the footer, in inches.
+        fig_w, fig_h = fig.get_size_inches()
+        label_x, left, right = 0.36, 2.85, 11.64
+        base, row_gap = 1.40, 0.60
+        top = band_bottom * fig_h - 0.55
+        row_h = (top - base - row_gap) / 2
+        # Above the tallest bar there is always room for a two-line count.
+        y_max = peak / (1 - 0.62 / row_h)
+        # The labels stop at the first one that clears the tallest bar.
+        step = 10 if y_max <= 50 else 20
+        ticks = [t for t in range(step, peak + step, step) if t <= y_max]
 
-        # Actual-score markers + rounded-bbox labels anchored above bar tops.
-        # Bumped headroom so badges sit clearly above the tallest bar.
-        # Close-score stagger spans more vertically so the two boxes don't
-        # graze each other or the bar tops.
-        # Headroom is only needed when the two badges have to stagger
-        # vertically; otherwise 1.45 leaves a third of the axis empty and
-        # squashes the bars into the bottom half.
-        scores_close = abs(home_score - away_score) <= 1
-        peak = max(home_counts.max(), away_counts.max())
-        y_top = peak * (1.45 if scores_close else 1.12)
-        if scores_close:
-            # Lower-scoring team's badge sits higher to clear the overlap.
-            away_badge_y = y_top * 0.97 if away_score > home_score else y_top * 0.78
-            home_badge_y = y_top * 0.97 if home_score > away_score else y_top * 0.78
-            if away_score == home_score:
-                away_badge_y, home_badge_y = y_top * 0.97, y_top * 0.78
-        else:
-            away_badge_y = home_badge_y = y_top * 0.97
+        axes = []
+        for i, (team, score, runs) in enumerate(teams):
+            y0 = base + (1 - i) * (row_h + row_gap)
+            ax = fig.add_axes([left / fig_w, y0 / fig_h,
+                               (right - left) / fig_w, row_h / fig_h],
+                              sharex=axes[0] if axes else None,
+                              sharey=axes[0] if axes else None)
+            axes.append(ax)
+            ax.set_facecolor(PALETTE['bg'])
+            ax.set_xlim(-0.6, len(_RUN_LABELS) - 0.4)
+            ax.set_ylim(0, y_max)
 
-        for score, color, team, badge_y in [
-            (away_score, away_color, away_team, away_badge_y),
-            (home_score, home_color, home_team, home_badge_y),
-        ]:
-            ax.axvline(x=score, color=color, linestyle='--',
-                       linewidth=2.0, alpha=0.85, zorder=4)
-            ax.text(score, badge_y,
-                    f'{team} {score}\n(Actual)',
-                    ha='center', va='top', fontsize=9, fontweight='bold',
-                    color=PALETTE['text'], zorder=6,
-                    bbox=dict(boxstyle='round,pad=0.4',
-                              facecolor=PALETTE['bg'], edgecolor=color,
-                              linewidth=1.4))
+            games = _games_of_100(runs)
+            solid = min(int(score), len(_RUN_LABELS) - 1)
+            counts = _run_counts(runs)
+            under_one = (counts[solid] * 100 / counts.sum() < 0.5
+                         or games[solid] == 0)
+            heights = [_STUB if under_one and slot == solid else g
+                       for slot, g in enumerate(games)]
+            color = get_team_color(team_colors, team, idx=0)
+            slots = [slot for slot, h in enumerate(heights) if h]
+            ax.bar(slots, [heights[slot] for slot in slots], width=_BAR_WIDTH,
+                   color=[color if slot == solid else lighten(color, 0.70)
+                          for slot in slots],
+                   edgecolor=color, linewidth=0.8, zorder=3)
+            _draw_count(ax, solid, heights[solid],
+                        'under 1' if under_one else str(games[solid]), color)
+            _draw_row_label(ax, team, score, label_x)
 
-        # Win-prob inline annotation — concise phrasing.
-        leader = home_team if home_win_percentage >= away_win_percentage else away_team
-        leader_pct = max(home_win_percentage, away_win_percentage)
-        leader_color = home_color if leader == home_team else away_color
-        ax.text(0.99, 0.04,
-                f'{leader} win {leader_pct:.0f}% of simulations',
-                transform=ax.transAxes, ha='right', va='bottom',
-                fontsize=10, fontstyle='italic', color=leader_color,
-                fontweight='bold')
+            ax.set_xticks(range(len(_RUN_LABELS)), _RUN_LABELS)
+            ax.set_yticks(ticks)
+            ax.tick_params(axis='x', length=0, pad=6, labelsize=15,
+                           labelcolor=PALETTE['text'])
+            ax.tick_params(axis='y', length=0, pad=5, labelsize=13,
+                           labelcolor=PALETTE['text_muted'])
+            ax.grid(True, axis='y', linestyle='-', linewidth=1.2,
+                    color=PALETTE['grid'])
+            ax.grid(False, axis='x')
+            ax.set_axisbelow(True)
+            for side in ('top', 'right', 'left'):
+                ax.spines[side].set_visible(False)
+            ax.spines['bottom'].set_color(PALETTE['spine'])
+            ax.spines['bottom'].set_linewidth(1.2)
+            ax.spines['bottom'].set_zorder(4)
 
-        # Axis formatting
-        ax.set_xlim(-0.5, max_runs + 0.5)
-        ax.set_ylim(0, y_top * 1.05)
-        ax.set_xticks(range(max_runs + 1))
-        ax.yaxis.set_major_locator(ticker.MaxNLocator(integer=True))
-        ax.set_xlabel('Runs Scored', fontsize=12, labelpad=8, color=PALETTE['text'])
-        ax.set_ylabel('Frequency', fontsize=12, labelpad=8, color=PALETTE['text'])
-        ax.grid(True, axis='y', linestyle='--', alpha=0.45, color=PALETTE['grid'])
-        ax.set_axisbelow(True)
-        for s in ['top', 'right']:
-            ax.spines[s].set_visible(False)
-        for s in ['bottom', 'left']:
-            ax.spines[s].set_color(PALETTE['spine'])
-
-        # Upper left: run distributions are right-skewed, so the upper right
-        # is where the tail lives and the upper left is reliably empty.
-        ax.legend(loc='upper right', frameon=False, fontsize=11)
+        axes[0].annotate('simulated games out of 100', (0, 1),
+                         xycoords='axes fraction', xytext=(0, 5),
+                         textcoords='offset points', ha='left', va='bottom',
+                         fontsize=13, color=PALETTE['text_muted'])
+        axes[1].set_xlabel('Runs scored', fontsize=16, labelpad=5,
+                           color=PALETTE['text'])
+        fig.text(0.5, 0.33 / fig_h,
+                 'Solid bar = the actual score. Based on '
+                 f'{len(home_runs_scored):,} simulated games.',
+                 ha='center', va='bottom', fontsize=13,
+                 color=PALETTE['text_muted'])
 
         filepath = _out_path(images_dir, away_team, home_team,
                              away_score, home_score, percentages, 'rd')

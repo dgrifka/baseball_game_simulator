@@ -37,6 +37,7 @@ TITLES = ('Who hit the ball better?', 'How many runs did each team deserve?',
 def dejavu_with_a_band(monkeypatch):
     """DejaVu Sans everywhere and a filled band; both restored afterwards."""
     monkeypatch.setattr(style, '_BODY_FONTS', ['DejaVu Sans'])
+    monkeypatch.setattr(viz, 'getImage', lambda *a, **k: None)   # no logo downloads
     saved = dict(style.PALETTE)
     style.PALETTE.update(band='#123456', title_ink='#FFFFFF', stamp_ink='#FFFFFF')
     with matplotlib.rc_context({'font.family': ['DejaVu Sans']}):
