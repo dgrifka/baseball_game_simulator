@@ -66,3 +66,59 @@ def test_player_id_map_merges_batters_and_pitchers(mod):
 
 def test_player_id_map_tolerates_missing_columns(mod):
     assert mod.player_id_map(pd.DataFrame({"eventType": ["out"]})) == {}
+
+
+def test_team_facts_counts_balls_bases_runs_and_strikeouts(mod):
+    team_outcomes = [
+        ({"launch_speed": 101.0}, "home_run", "A", "P"),
+        ({"launch_speed": 95.0}, "out", "B", "P"),
+        ({"launch_speed": 88.0}, "double", "A", "P"),
+        ("strikeout", "out", "C", "P"),
+        ("walk", "walk", "B", "P"),
+        ("stolen_base", "stolen_base", "B", "P"),
+    ]
+    # The walk and the steal carry a base each and must not count as contact.
+    estimated_bases = [3.5, 0.75, 1.25, 0, 1, 1]
+    feed_plays = pd.DataFrame({
+        "ab_num": [1, 2, 3, 4, 4, 5, 6],       # play 4 spans two pitches
+        "eventType": ["home_run", "field_out", "double", "strikeout", "strikeout",
+                      "walk", "strikeout_double_play"],
+    })
+    facts = mod.team_facts(team_outcomes, estimated_bases, [3, 9, 9, 10, 14],
+                           feed_plays, replayed_at_bats=[1, 2, 3, 4, 5])
+    assert facts == {
+        "balls_in_play": 3, "estimated_bases": 5.5, "actual_bases": 6,
+        "replays": 5, "most_common_runs": 9, "average_runs": 9.0,
+        "replays_with_10_or_more": 2,
+        "strikeouts_in_feed": 2, "strikeouts_replayed": 1,
+    }
+
+
+def test_team_facts_does_not_count_an_unmeasured_out_as_a_strikeout(mod):
+    # outcomes() files a ball in play with no exit velocity under "strikeout".
+    feed_plays = pd.DataFrame({"ab_num": [1, 2], "eventType": ["field_out", "strikeout"]})
+    facts = mod.team_facts([("strikeout", "out", "A", "P"), ("strikeout", "out", "B", "P")],
+                           [0, 0], [0, 0], feed_plays, replayed_at_bats=[1, 2])
+    assert (facts["strikeouts_in_feed"], facts["strikeouts_replayed"]) == (1, 1)
+    assert facts["balls_in_play"] == 0 and facts["estimated_bases"] == 0
+
+
+def test_team_facts_rejects_bases_that_do_not_line_up(mod):
+    feed_plays = pd.DataFrame({"ab_num": [], "eventType": []})
+    with pytest.raises(ValueError, match="one value per outcome"):
+        mod.team_facts([("walk", "walk", "A", "P")], [], [1], feed_plays, [])
+
+
+def test_facts_lines_print_every_number(mod):
+    lines = mod.facts_lines("Dodgers", {
+        "balls_in_play": 3, "estimated_bases": 5.5, "actual_bases": 6,
+        "replays": 10000, "most_common_runs": 9, "average_runs": 9.0,
+        "replays_with_10_or_more": 4712,
+        "strikeouts_in_feed": 2, "strikeouts_replayed": 1,
+    })
+    assert lines == [
+        "Dodgers: 3 balls in play worth 5.50 estimated bases, got 6",
+        "Dodgers: most common total 9 runs, average 9.00, "
+        "10 or more in 4,712 of 10,000 replays",
+        "Dodgers: 2 strikeouts in the feed, 1 in the replays",
+    ]
