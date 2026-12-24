@@ -17,9 +17,9 @@ ball's full feature row and the raw weather the feed reported.
 for each exit-velocity bin in ``Model/model_metadata.json``. It reads only
 that file, so it needs no network.
 
-Both are drawn with the same title strip, fonts and background as the four
-game charts (``Simulator/style.py``). The four game charts themselves come
-from ``make_readme_images.py``.
+Both use the fonts and background of the four game charts and the title strip
+of the estimated bases table (``Simulator/style.py``). The other three game
+charts have a header of their own. All four come from ``make_readme_images.py``.
 """
 import argparse
 import json

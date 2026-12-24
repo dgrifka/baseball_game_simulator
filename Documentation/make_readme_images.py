@@ -11,7 +11,12 @@ with a fixed seed, and writes the spray chart, run distribution, estimated
 bases table and player contribution chart to ``Documentation/Images/``. This
 is the same fetch -> outcomes -> simulate -> render chain the daily pipeline
 runs; there is no separate rendering path, so the README pictures always
-reflect the shipped chart code.
+reflect the shipped chart code. The one choice made here is that the player
+chart loads no photos, so its rows show the team logos.
+
+It also prints the numbers the README quotes about the game: the win shares,
+and for each team its balls in play, their estimated and actual bases, its run
+totals across the replays, and its strikeouts.
 
 The two validation plots in the README (``spray_angle_validation.png`` and
 ``ev_la_spray_angle.png``) come from ``readme_image_generator.ipynb`` instead.
@@ -31,6 +36,8 @@ DEFAULT_GAME_PK = 813024
 DEFAULT_SEED = 20251101
 DEFAULT_SIMS = 10000
 DEFAULT_OUT_DIR = os.path.join(REPO_ROOT, "Documentation", "Images")
+
+HIT_BASES = {"single": 1, "double": 2, "triple": 3, "home_run": 4}
 
 
 def game_context(schedule_json, teams_df):
@@ -73,6 +80,52 @@ def player_id_map(game_data):
     return mapping
 
 
+def team_facts(team_outcomes, estimated_bases, runs, feed_plays, replayed_at_bats):
+    """One team's numbers that the README quotes.
+
+    ``team_outcomes`` is the list from ``outcomes()`` and ``estimated_bases``
+    holds one value per entry, as ``calculate_total_bases()`` returns them.
+    ``runs`` is the team's total in each replay. ``feed_plays`` has the team's
+    ``ab_num`` and ``eventType`` from the feed, where a play can span several
+    rows, and ``replayed_at_bats`` the ``ab_num`` of every play the replays use.
+    """
+    estimated_bases = list(estimated_bases)
+    if len(estimated_bases) != len(team_outcomes):
+        raise ValueError(f"need one value per outcome: {len(team_outcomes)} outcomes, "
+                         f"{len(estimated_bases)} values")
+    # A ball in play is a dict; walks, strikeouts and steals are strings.
+    contact = [(outcome[1], float(bases))
+               for outcome, bases in zip(team_outcomes, estimated_bases)
+               if isinstance(outcome[0], dict)]
+    totals = pd.Series(list(runs)).astype(int)
+    plays = feed_plays.drop_duplicates("ab_num")
+    strikeouts = plays[plays["eventType"].astype(str).str.startswith("strikeout")]
+    return {
+        "balls_in_play": len(contact),
+        "estimated_bases": sum(bases for _, bases in contact),
+        "actual_bases": sum(HIT_BASES.get(event, 0) for event, _ in contact),
+        "replays": len(totals),
+        "most_common_runs": int(totals.mode().iloc[0]),
+        "average_runs": float(totals.mean()),
+        "replays_with_10_or_more": int((totals >= 10).sum()),
+        "strikeouts_in_feed": len(strikeouts),
+        "strikeouts_replayed": int(strikeouts["ab_num"].isin(list(replayed_at_bats)).sum()),
+    }
+
+
+def facts_lines(team, facts):
+    """``team_facts()`` as the lines ``render`` prints."""
+    return [
+        f"{team}: {facts['balls_in_play']} balls in play worth "
+        f"{facts['estimated_bases']:.2f} estimated bases, got {facts['actual_bases']}",
+        f"{team}: most common total {facts['most_common_runs']} runs, "
+        f"average {facts['average_runs']:.2f}, 10 or more in "
+        f"{facts['replays_with_10_or_more']:,} of {facts['replays']:,} replays",
+        f"{team}: {facts['strikeouts_in_feed']} strikeouts in the feed, "
+        f"{facts['strikeouts_replayed']} in the replays",
+    ]
+
+
 def render(game_pk, out_dir, num_simulations, seed):
     """Fetch one game, simulate it, write the four charts. Returns their paths.
 
@@ -97,7 +150,7 @@ def render(game_pk, out_dir, num_simulations, seed):
     print(f"{ctx['away_team']} {ctx['away_score']} @ {ctx['home_team']} {ctx['home_score']}, "
           f"{ctx['venue']}, {ctx['formatted_date']}")
 
-    game_data, _all_pbp, steals_and_pickoffs = get_game_info(game_pk, all_columns=False)
+    game_data, all_pbp, steals_and_pickoffs = get_game_info(game_pk, all_columns=False)
     game_data["venue.name"] = ctx["venue"]
     steals_and_pickoffs = steals_and_pickoffs.drop_duplicates(subset=["startTime"], keep="first")
 
@@ -126,6 +179,12 @@ def render(game_pk, out_dir, num_simulations, seed):
         seed=seed,
     )
     print(f"DTW: {ctx['away_team']} {away_wp}% - {home_wp}% {ctx['home_team']} (tie {tie_pct}%)")
+    for team, is_top, team_outcomes, bases, runs in (
+            (ctx["away_team"], True, away_outcomes, away_bases, away_runs),
+            (ctx["home_team"], False, home_outcomes, home_bases, home_runs)):
+        facts = team_facts(team_outcomes, bases["estimated_bases"], runs,
+                           all_pbp[all_pbp["isTopInning"] == is_top], game_data["ab_num"])
+        print("\n".join(facts_lines(team, facts)))
 
     common = (ctx["home_team"], ctx["away_team"], ctx["home_score"], ctx["away_score"],
               home_wp, away_wp, tie_pct)
@@ -140,6 +199,8 @@ def render(game_pk, out_dir, num_simulations, seed):
         player_contribution_chart(home_outcomes, away_outcomes, *common, mlb_team_logos,
                                   ctx["formatted_date"], out_dir,
                                   player_id_map=player_id_map(game_data),
+                                  # Team logos in the rows: this page loads no photos.
+                                  player_photos={},
                                   precomputed_home=bases_lookup(home_bases),
                                   precomputed_away=bases_lookup(away_bases)),
     ]

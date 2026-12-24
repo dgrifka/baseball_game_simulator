@@ -21,10 +21,14 @@ Replayed that way, Game 7 goes to the Dodgers 61 times in 100 and to the Blue
 Jays 29 times. The team that won was also the team that deserved to, by about
 two to one.
 
-![How often each team scored each run total across 10,000 replays of Game 7](Documentation/Images/Dodgers_Blue%20Jays_5-4--61-29_rd.png)
+![Two rows of bars, the Dodgers above the Blue Jays: how many of 100 simulated games ended on each run total from 0 to 9, with ten or more in one last bar and the real score's bar solid](Documentation/Images/Dodgers_Blue%20Jays_5-4--61-29_rd.png)
 
 The other 10 replays in 100 are ties, since each team's replay is scored on its
 own and the simulator plays no extra innings when the two totals match.
+
+The chart gives each team a row of bars, counted out of 100 replays. The solid
+bar is the score that really happened, and the last bar holds every total of ten
+runs or more. The Dodgers' real 5 runs came up in only about 4 replays in 100.
 
 ## What does "deserve" mean?
 
@@ -208,20 +212,26 @@ flowchart TD
 ```
 
 The night's batted balls also get three charts of their own. The spray chart
-puts each team's batted balls where they went, ringed in the color of what the
-model thought each one was worth.
+puts each team's batted balls where they went, as dots that change color and
+grow in five steps, from an out to a home run, with what the model thought each
+one was worth. The five dots at the top are the key. A line above each field
+adds up the team's balls in play and walks, and up to five of its best balls
+carry the hitter's name.
 
-![Spray chart of Game 7: each team's batted balls on the field, each ringed in a color for its estimated bases](Documentation/Images/Dodgers_Blue%20Jays_5-4--61-29_spray.png)
+![Spray chart of Game 7: each team's batted balls on the field, as dots in five steps of color and size for estimated bases, with the best-hit balls named](Documentation/Images/Dodgers_Blue%20Jays_5-4--61-29_spray.png)
 
 The estimated bases table ranks the night's 15 most valuable batted balls by
 that worth, and Edman's caught fly ball is sixth.
 
 ![Table of Game 7's 15 batted balls with the most estimated bases, with speed, angle, direction, result and home run chance for each](Documentation/Images/Dodgers_Blue%20Jays_5-4--61-29_estimated_bases.png)
 
-The player chart adds up each hitter's estimated bases, with one base for each
-walk, and each pitcher's estimated bases allowed.
+The player chart shows the twelve hitters with the most estimated bases, with
+one base for each walk or hit by pitch, and up to ten pitchers by the estimated
+bases they allowed. A team logo marks each row. A caller can also pass
+`replacement_rates`, and the pitching panel then ranks pitchers by bases saved
+against a replacement arm.
 
-![Bars of estimated bases for each Game 7 hitter and estimated bases allowed for each pitcher](Documentation/Images/Dodgers_Blue%20Jays_5-4--61-29_player_contributions.png)
+![Bars of estimated bases for the twelve Game 7 hitters with the most, and of estimated bases allowed for ten pitchers, with a team logo in each row](Documentation/Images/Dodgers_Blue%20Jays_5-4--61-29_player_contributions.png)
 
 ## What does the simulator miss?
 
@@ -262,8 +272,10 @@ off unless a caller passes it. The charts posted after a game ends are made
 with it from the 2027 season on, and those posted for earlier seasons were made
 without it.
 
-The replays also score more than the real night did. The Dodgers' most common
-replay total is 9 runs and the Blue Jays' is 7, beside a real 5 to 4.
+The replays also score more than the real night did. The Dodgers average about
+9.4 runs a replay and the Blue Jays about 7.9, beside a real 5 to 4. The Dodgers
+reach ten or more in about 47 replays in 100 and the Blue Jays in about 27, which
+is why the last bar is the tallest in both rows of the run chart.
 
 Part of that is the contact. By the model's count, the Dodgers' batted balls
 were worth about 29 bases and got 21, while the Blue Jays' were worth about 22
@@ -323,16 +335,17 @@ All three scores are on the 78,602 test balls from 2026.
 Accuracy is 0.826, which means the model's most likely result was the real
 result for 82.6 percent of test balls. That sounds better than it is, since
 most batted balls are outs. In this repo's 2025 batted balls 67.8 percent were
-outs, so a model that always said "out" would be right about two times in
-three. Accuracy also checks only the top choice, and the replays use all five
-chances.
+not hits, which is what the model calls an out, so a model that always said
+"out" would be right about two times in three. Accuracy also checks only the top
+choice, and the replays use all five chances.
 
 Log loss is 0.4388, and lower is better. It scores the chance the model gave to
 what really happened, and it punishes a confident miss far more than a cautious
 one, which matters because the replays draw from the chances themselves. The
 model before this one, with the park inputs but without spin and temperature
-(feature set F3), scored 0.4469 on the same test set, according to the deploy
-record in commit `691dec4`.
+(feature set F3), scored 0.4469 on its own, smaller 2026 test set of 46,898
+balls, according to its metadata in commit `28e40ab`, so the two scores are not
+a like-for-like comparison.
 
 CRPS, the continuous ranked probability score, is 0.174 on total bases. It
 compares the whole spread of bases the model expected with the bases the ball
@@ -579,9 +592,10 @@ pytest tests/ -q
 `Model/batted_ball_model.pkl` is a pickled scikit-learn pipeline, and unpickling
 across versions is not guaranteed.
 
-The suite has about 175 tests and runs in about ten seconds from the repo root.
+The suite has about 540 tests and runs in about a minute from the repo root.
 CI (`.github/workflows/ci.yml`) runs the same command on Python 3.11 and 3.12
-for every push to `main` and every pull request.
+for every push to `main` and every pull request, and it also checks the text of
+each change.
 
 ### Images
 
@@ -597,8 +611,14 @@ for every push to `main` and every pull request.
 
 ```
 baseball_game_simulator/
-├── .github/                        # CI workflow and Dependabot
-├── Data/                           # Historical parquet and CSVs for notebooks and tests
+├── .github/
+│   ├── workflows/                  # CI
+│   ├── scripts/                    # The text check CI runs on each change
+│   └── dependabot.yml
+├── Data/
+│   ├── batted_balls/, games/, teams/  # Parquet files for notebooks and tests
+│   ├── contour_data.csv            # Read by the launch speed and angle chart
+│   └── fences.csv                  # Park fence outlines
 ├── Documentation/
 │   ├── Images/                     # Every image on this page
 │   ├── make_readme_images.py       # The four Game 7 charts
@@ -608,16 +628,22 @@ baseball_game_simulator/
 │   ├── data/                       # Park wall outlines and altitudes
 │   ├── batted_ball_model.pkl       # The shipped model (scikit-learn pipeline)
 │   ├── bbe_physics.py              # Spin, air density and spin-aware carry
+│   ├── data_loader.py              # Loads the parquet files in Data/
 │   ├── feature_engineering.py      # Spray angle, park geometry and the 28 inputs
-│   └── model_metadata.json         # Inputs, split sizes and scores
+│   ├── model_metadata.json         # Inputs, split sizes and scores
+│   └── Spray_Angle_Model.ipynb     # Historical training notebook (2025)
 ├── Research/                       # Season win-probability and venue-effects notebooks
 ├── Simulator/
+│   ├── assets/                     # The logo stamped on each chart
+│   ├── constants.py                # Season, parks, team colors and logos
 │   ├── game_simulator.py           # Outcomes, baserunning, scalar replays
 │   ├── vector_engine.py            # Vectorized replays (the default)
 │   ├── get_game_information.py     # MLB Stats API client
-│   └── visualizations.py, style.py # The game charts and their shared style
+│   ├── visualizations.py, style.py # The game charts and their shared style
+│   ├── team_mapping.py             # Full and short team names
+│   └── utils.py                    # Reload helpers for Colab
 ├── tests/                          # pytest suite, incl. test_article_figures_script.py
-└── requirements.txt, pyproject.toml
+└── requirements.txt, pyproject.toml, LICENSE
 ```
 
 ## Research
