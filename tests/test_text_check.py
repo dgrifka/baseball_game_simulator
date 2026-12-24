@@ -63,6 +63,10 @@ def _plain_git():
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
         patch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        # Never guess an identity from the machine: some machines cannot.
+        patch.setenv("GIT_CONFIG_COUNT", "1")
+        patch.setenv("GIT_CONFIG_KEY_0", "user.useConfigOnly")
+        patch.setenv("GIT_CONFIG_VALUE_0", "true")
         for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
             patch.delenv(name, raising=False)
         yield
@@ -75,11 +79,11 @@ class Repo:
         self.git("init", "-q", "-b", "main")
         self.commit("first", {"LICENSE": LICENSE, "notes.txt": "one\ntwo\n"})
 
-    def git(self, *args, author=AUTHOR, committer=None):
+    def git(self, *args, author=AUTHOR, committer=None, check=True):
         ident = ["-c", "user.name=someone", "-c", f"user.email={committer or author}"]
         return subprocess.run(
             ["git", "-C", str(self.path), *ident, *args],
-            check=True, capture_output=True, text=True,
+            check=check, capture_output=True, text=True,
         ).stdout.strip()
 
     def commit(self, message, files=None, author=AUTHOR, committer=None):
@@ -227,7 +231,8 @@ def test_merge_reads_only_what_settling_a_conflict_added(repo, check):
     repo.git("checkout", "-q", "main")
     repo.commit("main, already there", {"notes.txt": f"one\n{OUTSIDE}\n"})
     repo.git("checkout", "-q", "side")
-    subprocess.run(["git", "-C", str(repo.path), "merge", "-q", "main"], capture_output=True)
+    repo.git("merge", "-q", "main", check=False)  # stops at the conflict
+    assert (repo.path / ".git" / "MERGE_HEAD").exists()
     merge = repo.commit("merge", {"notes.txt": f"one\n{OUTSIDE}\nside\n{STORED}\n"})
     code, out = check("--range", "main..side")
     assert code == 1
