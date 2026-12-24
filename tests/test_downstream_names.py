@@ -28,7 +28,7 @@ DOWNSTREAM_NAMES = {
     "Simulator.get_game_information": ["fetch_games", "get_game_info", "team_info"],
     "Simulator.style": ["PALETTE"],
     "Simulator.visualizations": [
-        "create_estimated_bases_table", "la_ev_graph", "player_contribution_chart",
+        "SHORT_NAMES", "create_estimated_bases_table", "la_ev_graph", "player_contribution_chart",
         "run_dist", "spray_chart",
     ],
 }
