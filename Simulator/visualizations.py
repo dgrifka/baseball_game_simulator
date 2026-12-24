@@ -5,8 +5,7 @@ from matplotlib.patches import Rectangle
 import matplotlib.patches as patches
 from matplotlib.patches import Polygon
 from scipy.interpolate import griddata
-from matplotlib.colors import LinearSegmentedColormap, Normalize, to_rgb
-from matplotlib.cm import ScalarMappable
+from matplotlib.colors import to_rgb
 from matplotlib.transforms import Bbox
 import matplotlib.colors as colors
 import pandas as pd
@@ -20,11 +19,15 @@ from Simulator.constants import (
 )
 from Simulator.game_simulator import prepare_batted_ball_features
 from Simulator.style import (
-    PALETTE, apply_base_style, get_team_color, lighten,
+    PALETTE, apply_base_style, get_team_color, lighten, darken,
     stamp_header, title_axes, draw_title_block, draw_game_header, finalize,
-    heading_font, place_mark,
+    heading_font, place_mark, _line_ems,
 )
-from matplotlib.offsetbox import OffsetImage, AnnotationBbox
+from matplotlib.offsetbox import (
+    AnnotationBbox, DrawingArea, HPacker, OffsetImage, TextArea, VPacker,
+)
+from matplotlib.path import Path
+from matplotlib.patheffects import withStroke
 import requests
 from io import BytesIO
 from PIL import Image, ImageEnhance
@@ -1451,31 +1454,53 @@ def calculate_expected_bases_for_spray(outcome_dict, pipeline):
         return 0.5
 
 
-# Continuous Estimated Bases colormap, anchored at PALETTE values so the
-# spray chart's ring colors stay consistent with the rest of the chart family.
-# Anchors: out (xbases=0) -> single (1) -> xbh (2) -> hr (4).
-# Alpha fades in from fully transparent at xbases=0 so out-quality balls
-# essentially disappear, letting hit-quality contact pop against the field.
-ESTIMATED_BASES_CMAP = LinearSegmentedColormap.from_list(
-    'estimated_bases',
-    [
-        (0.00, (*to_rgb(PALETTE['out']),    0.00)),  # transparent at 0
-        (0.25, (*to_rgb(PALETTE['single']), 0.55)),  # 1B at xbases=1
-        (0.50, (*to_rgb(PALETTE['xbh']),    0.75)),  # 2B at xbases=2
-        (1.00, (*to_rgb(PALETTE['hr']),     0.90)),  # HR at xbases=4
-    ],
-    N=256,
-)
-ESTIMATED_BASES_NORM = Normalize(vmin=0.0, vmax=4.0)
+# The spray chart's dots: one step per base, from an out to a home run.
+_STEP_LABELS = ('Out', '1B', '2B', '3B', 'HR')
+_DOT_DIAMETERS = (7.0, 11.0, 14.0, 16.5, 19.0)    # points; the area grows evenly
+_DOT_EDGE = 0.8                                   # points
+
+# The spray chart's layout, in inches.
+_SPRAY_W = 12.0              # figure width
+_SPRAY_MARGIN = 0.36         # figure edge to field, left and right
+_FIELD_GAP = 0.24            # between the two fields
+_FIELD_W = (_SPRAY_W - 2 * _SPRAY_MARGIN - _FIELD_GAP) / 2
+_FIELD_H = 4.10
+_SPRAY_H = 7.15              # figure height
+_FIELD_BOTTOM = 0.45         # figure bottom to field, room for the footer
+_HEADING_H = 0.82            # field to the top of the team heading
+_PARTS_ROW_H = 0.23          # a second row in the heading's parts line
+_SPRAY_SAVED_W = 11.48       # expected saved width
+_SPRAY_TEXT = 13             # points; the smallest text on the chart
+_PARTS_TEXT = 14             # points; the parts line
+
+_HALO = withStroke(linewidth=3, foreground='white')    # behind text on a field
+_FENCE_COLOR = '#3F3A33'
+_FENCE_TEXT_GAP = 6          # plot units from the fence to a distance text
 
 
-def get_expected_bases_color(xbases):
-    """Return RGBA from the continuous Estimated Bases colormap.
+def _bases_step(xbases):
+    """Estimated bases as a step from 0 (an out) to 4 (a home run).
 
-    Anchored at PALETTE: out (xbases=0) -> single (1) -> xbh (2) -> hr (4).
-    Inputs outside [0, 4] are clipped by Normalize.
+    The nearest whole base, a half going up. Not a number is step 0.
     """
-    return ESTIMATED_BASES_CMAP(ESTIMATED_BASES_NORM(xbases))
+    if pd.isna(xbases):
+        return 0
+    return int(min(max(xbases + 0.5, 0), 4))
+
+
+def _step_colors():
+    """The five steps' fill colors, read from PALETTE when called."""
+    xbh, hr = to_rgb(PALETTE['xbh']), to_rgb(PALETTE['hr'])
+    return [lighten(PALETTE['out'], 0.35),
+            to_rgb(PALETTE['single']),
+            xbh,
+            tuple((a + b) / 2 for a, b in zip(xbh, hr)),
+            hr]
+
+
+def _dot_radius(xbases):
+    """A ball's dot radius in points, its edge included."""
+    return (_DOT_DIAMETERS[_bases_step(xbases)] + _DOT_EDGE) / 2
 
 
 def get_stadium_fence_curve(venue_name):
@@ -1525,10 +1550,15 @@ def get_stadium_fence_curve(venue_name):
     return x_coords, y_coords, dims_raw, angles_deg, distances_plot
 
 
-def draw_baseball_field(ax, venue_name='default'):
+def draw_baseball_field(ax, venue_name='default', foul_line_length=None):
     """
     Draw baseball field with stadium-specific fence dimensions.
     Grass fills only to the fence line.
+
+    Each foul line is white on the grass and dark past the fence, where the
+    page behind it is pale. ``foul_line_length`` is in plot units and defaults
+    to 48 ft past the park's deepest fence. The two corner distances sit
+    beside the foul line, in foul ground, so the line never crosses them.
 
     Returns:
         list[matplotlib.text.Text]: the three fence distance labels (LF, CF,
@@ -1576,36 +1606,31 @@ def draw_baseball_field(ax, venue_name='default'):
         rf_dist = dims['RF']
 
     # Foul lines (extend past fence for HR visibility)
-    max_fence = max_fence_ft * FEET_TO_PLOT
-    foul_extension = max_fence + 12
+    if foul_line_length is None:
+        foul_line_length = max_fence_ft * FEET_TO_PLOT + 12
 
-    for angle in [-45, 45]:
-        angle_rad = np.radians(90 - angle)
-        x_end = foul_extension * np.cos(angle_rad)
-        y_end = foul_extension * np.sin(angle_rad)
-        ax.plot([0, x_end], [0, y_end], color=line_color, linewidth=2, alpha=0.8, zorder=3)
+    for side, dist_ft in ((-1, lf_dist), (1, rf_dist)):
+        fence, end = np.sqrt(0.5) * np.array([dist_ft * FEET_TO_PLOT, foul_line_length])
+        ax.plot([0, side * fence], [0, fence], color=line_color,
+                linewidth=2, alpha=0.8, zorder=3)
+        ax.plot([side * fence, side * end], [fence, end], color=_FENCE_COLOR,
+                linewidth=2, zorder=3)
 
     # Fence line
-    ax.plot(fence_x, fence_y, color='#3F3A33', linewidth=2.5, zorder=4)
+    ax.plot(fence_x, fence_y, color=_FENCE_COLOR, linewidth=2.5, zorder=4)
 
-    # Distance labels just outside the fence
-    label_positions = [
-        (-45, lf_dist, 'right'),
-        (0, cf_dist, 'center'),
-        (45, rf_dist, 'left')
-    ]
-
-    fence_label_texts = []
-    for angle, dist_ft, ha in label_positions:
-        angle_rad = np.radians(90 - angle)
-        dist_plot = dist_ft * FEET_TO_PLOT
-        label_dist = dist_plot + 6
-        label_x = label_dist * np.cos(angle_rad)
-        label_y = label_dist * np.sin(angle_rad)
-        fence_label_texts.append(
-            ax.text(label_x, label_y, f"{dist_ft}'", ha=ha, va='bottom',
-                    fontsize=11, color='#3F3A33', fontweight='bold', zorder=5)
-        )
+    # Distance labels just outside the fence. A corner label hangs below and
+    # outside the point where its foul line meets the fence.
+    lf, rf = (np.sqrt(0.5) * d * FEET_TO_PLOT for d in (lf_dist, rf_dist))
+    beside = np.sqrt(0.5) * _FENCE_TEXT_GAP / 2
+    fence_label_texts = [
+        ax.text(x, y, f"{dist_ft}'", ha=ha, va=va, fontsize=_SPRAY_TEXT,
+                color=_FENCE_COLOR, fontweight='bold', path_effects=[_HALO],
+                zorder=11)              # over a ball that lands on the number
+        for x, y, dist_ft, ha, va in (
+            (-lf - beside, lf - beside, lf_dist, 'right', 'top'),
+            (0, cf_dist * FEET_TO_PLOT + _FENCE_TEXT_GAP, cf_dist, 'center', 'bottom'),
+            (rf + beside, rf - beside, rf_dist, 'left', 'top'))]
 
     # Home plate — real proportions: 17" front, 8.5" sides, 12" back edges
     # Scaled so half-width = 2.5 plot units; back depth = sqrt(12²-8.5²)/8.5 * 2.5
@@ -1624,9 +1649,9 @@ def draw_baseball_field(ax, venue_name='default'):
     return fence_label_texts
 
 
-# The rounded bbox drawn around a name label extends past the text itself
-# (boxstyle pad=0.2 at 9pt), and a label that merely touches a fence text still
-# reads as a collision. Both are covered by padding every measured box.
+# The white halo around a name label extends past the text itself, and a label
+# that merely touches a fence text still reads as a collision. Both are covered
+# by padding every measured box.
 _LABEL_BOX_PAD_PX = 4
 
 
@@ -1653,14 +1678,43 @@ def _measuring_renderer(fig):
         return None
 
 
+def _covers_dot(box, dot):
+    """Whether a display-space bbox reaches into a dot, ``(x, y, radius)``."""
+    x, y, radius = dot
+    dx = max(box.x0 - x, 0, x - box.x1)
+    dy = max(box.y0 - y, 0, y - box.y1)
+    return np.hypot(dx, dy) < radius
+
+
+def _crosses_dot(line, dot):
+    """Whether a line, as two points, passes through a dot."""
+    start, along, center = line[0], line[1] - line[0], np.array(dot[:2])
+    share = np.clip((center - start) @ along / max(along @ along, 1e-9), 0, 1)
+    return np.hypot(*(start + share * along - center)) < dot[2]
+
+
+def _name_line(box, dot):
+    """The line from a name's bbox to the edge of its dot, as two points."""
+    center, radius = np.array(dot[:2]), dot[2]
+    start = np.clip(center, box.min, box.max)
+    toward_name = (start - center) / np.hypot(*(start - center))
+    return np.array([start, center + radius * toward_name])
+
+
 def _place_spray_labels(ax, team_bbs, x_extent, axis_limit,
                         min_xbases=None, max_labels=10, fallback_top=3,
                         *, extra_obstacles=None):
-    """Place batted-ball labels with smart collision-avoiding placement.
+    """Name the hitters of the best-hit balls, each name beside its own dot.
 
-    Scores 8 candidate offsets per label to avoid overlaps with other labels,
-    stay inside axis bounds, and prefer positions below the marker. Draws a
-    thin gray connecting line from the label to the batted ball marker.
+    Scores 10 candidate offsets per label to avoid overlaps with other labels,
+    stay inside axis bounds, and prefer positions below the dot. A thin gray
+    line runs from the name to its dot. The candidates are then checked as
+    drawn, the near ones first. A name has to be inside the field's limits,
+    clear of the fence distances and the other names, off its own dot, and off
+    every dot worth a single or more. The first spot that also keeps the name
+    and its line off all other dots wins. Without one, the name may cover an
+    out's dot, and its line may cross another dot. A name with no such spot is
+    dropped.
 
     Selection rule:
       - If ``min_xbases`` is set, label every ball with ``xbases >= min_xbases``
@@ -1708,41 +1762,48 @@ def _place_spray_labels(ax, team_bbs, x_extent, axis_limit,
         return
 
     # Candidate offsets (dx, dy in points) and alignment hints
-    # (offset_pts_x, offset_pts_y, ha, va)
+    # (offset_pts_x, offset_pts_y, ha, va). All of them clear the largest dot.
     _CANDIDATES = [
-        ( 12, -12, 'left',   'top'),      # below-right
-        (-12, -12, 'right',  'top'),      # below-left
-        ( 12,  12, 'left',   'bottom'),   # above-right
-        (-12,  12, 'right',  'bottom'),   # above-left
-        ( 16,   0, 'left',   'center'),   # right
-        (-16,   0, 'right',  'center'),   # left
-        ( 10,  22, 'left',   'bottom'),   # far-above-right
-        (-10,  22, 'right',  'bottom'),   # far-above-left
+        ( 11, -11, 'left',   'top'),      # below-right
+        (-11, -11, 'right',  'top'),      # below-left
+        ( 11,  11, 'left',   'bottom'),   # above-right
+        (-11,  11, 'right',  'bottom'),   # above-left
+        ( 15,   0, 'left',   'center'),   # right
+        (-15,   0, 'right',  'center'),   # left
+        ( 10,  28, 'left',   'bottom'),   # far-above-right
+        (-10,  28, 'right',  'bottom'),   # far-above-left
+        ( 10, -28, 'left',   'top'),      # far-below-right
+        (-10, -28, 'right',  'top'),      # far-below-left
     ]
 
     # Approximate label size in data coordinates for overlap checks.
-    # A rough heuristic: ~18 data-units wide, ~8 tall (depends on zoom/DPI,
+    # A rough heuristic: ~28 data-units wide, ~12 tall (depends on zoom/DPI,
     # but close enough for penalty scoring).
-    label_half_w = 18
-    label_half_h = 8
+    label_half_w = 28
+    label_half_h = 12
+
+    # A field is about 400 points wide and spans 2 * x_extent.
+    scale = x_extent / 200.0
 
     placed = []  # list of (cx, cy) in data coords for placed labels
 
     # Fence-distance texts join the scoring as pre-placed labels, their
-    # anchors shifted to the text's approximate centre (va='bottom' always;
-    # ha shifts left-aligned text right and right-aligned text left).
+    # anchors shifted to the text's approximate center (ha shifts left-aligned
+    # text right and right-aligned text left; va does the same up and down).
     obstacle_texts = []
     for obstacle in (extra_obstacles or []):
+        va = 'bottom'
         if hasattr(obstacle, 'get_position'):
             obstacle_texts.append(obstacle)
             (ox, oy), ha = obstacle.get_position(), obstacle.get_ha()
+            va = obstacle.get_va()
         else:
             ox, oy, ha = obstacle
         if ha == 'left':
             ox += label_half_w * 0.5
         elif ha == 'right':
             ox -= label_half_w * 0.5
-        placed.append((ox, oy + label_half_h * 0.5))
+        placed.append((ox, oy + label_half_h * (-0.5 if va == 'top' else 0.5)))
 
     # Pixel pass. The scoring above works in approximate data units, which is
     # enough to steer a label but cannot tell whether the drawn text actually
@@ -1752,19 +1813,27 @@ def _place_spray_labels(ax, team_bbs, x_extent, axis_limit,
     # nothing. A name with no clean spot is dropped — a missing name beats an
     # unreadable one.
     renderer = _measuring_renderer(ax.figure)
-    obstacle_boxes = [_padded_box(t.get_window_extent(renderer=renderer))
-                      for t in obstacle_texts] if renderer else []
-    placed_boxes = []
+    taken = [_padded_box(t.get_window_extent(renderer=renderer))
+             for t in obstacle_texts] if renderer else []
+    lines = []                   # from the names placed so far to their dots
+
+    def on_screen(x, y):
+        return ax.transData.transform((x, y))
+
+    (left, bottom), (right, top) = (on_screen(-x_extent, ax.get_ylim()[0]),
+                                    on_screen(x_extent, axis_limit))
+    dots = [(*on_screen(b['x'], b['y']),
+             _dot_radius(b['xbases']) * ax.figure.dpi / 72) for b in team_bbs]
 
     for bb in top_bbs:
         bx, by = bb['x'], bb['y']
+        own_dot = next(dot for b, dot in zip(team_bbs, dots) if b is bb)
+        must_clear = [dot for b, dot in zip(team_bbs, dots)
+                      if b is bb or _bases_step(b['xbases']) >= 1]
         scores = {}
 
         for dx_pt, dy_pt, ha, va in _CANDIDATES:
             # Convert point offset to approximate data-coord offset.
-            # The axes span ~2*x_extent horizontally over ~800 display points
-            # (16-inch figure at 100 DPI / 2 subplots), so 1 point ≈ x_extent/400.
-            scale = x_extent / 400.0
             cx = bx + dx_pt * scale
             cy = by + dy_pt * scale
 
@@ -1786,7 +1855,7 @@ def _place_spray_labels(ax, team_bbs, x_extent, axis_limit,
             # --- Boundary penalty ---
             margin_x = x_extent * 0.05
             margin_y_top = axis_limit * 0.12  # extra heavy near subtitle
-            margin_y_bot = 3  # bottom axis starts at -3
+            margin_y_bot = 5  # bottom axis starts at -5
 
             if cx - label_half_w * 0.5 < -x_extent + margin_x:
                 score -= 100
@@ -1807,43 +1876,133 @@ def _place_spray_labels(ax, team_bbs, x_extent, axis_limit,
 
             scores[(dx_pt, dy_pt, ha, va)] = score
 
-        # Stable sort: equal scores keep _CANDIDATES order, so a label with
-        # nothing near it lands on the first candidate, as it always has.
-        ranked = sorted(_CANDIDATES, key=lambda c: -scores[c])
+        # The far spots come after all the near ones. Stable sort: equal scores
+        # keep _CANDIDATES order, so a label with nothing near it lands on the
+        # first candidate, as it always has.
+        ranked = sorted(_CANDIDATES, key=lambda c: (abs(c[1]) > 20, -scores[c]))
 
         annotation = ax.annotate(
             bb['last_name'], (bx, by),
             textcoords='offset points', xytext=ranked[0][:2],
-            fontsize=9, fontweight='bold',
+            fontsize=_SPRAY_TEXT, fontweight='bold',
             ha=ranked[0][2], va=ranked[0][3],
-            color='#1A1A1A', zorder=11,
-            bbox=dict(boxstyle='round,pad=0.2', facecolor='white',
-                      edgecolor='#999999', alpha=0.92, linewidth=0.6),
-            arrowprops=dict(arrowstyle='-', color='#888888',
-                            linewidth=0.8, shrinkA=0, shrinkB=6),
+            color=PALETTE['text'], zorder=11,
+            path_effects=[_HALO], annotation_clip=False,
         )
 
-        chosen = None
+        chosen = second_best = None
         for dx_pt, dy_pt, ha, va in ranked:
             annotation.set_position((dx_pt, dy_pt))
             annotation.set_ha(ha)
             annotation.set_va(va)
             if renderer is None:          # no canvas to measure against
-                chosen = (dx_pt, dy_pt)
+                chosen = (dx_pt, dy_pt, ha, va, None)
                 break
             box = _padded_box(annotation.get_window_extent(renderer=renderer))
-            if not any(box.overlaps(other)
-                       for other in obstacle_boxes + placed_boxes):
-                chosen = (dx_pt, dy_pt)
-                placed_boxes.append(box)
+            inside = (box.x0 >= left and box.x1 <= right
+                      and box.y0 >= bottom and box.y1 <= top)
+            if (not inside
+                    or any(box.overlaps(other) for other in taken)
+                    or any(_covers_dot(box, dot) for dot in must_clear)):
+                continue
+            line = Path(_name_line(box, own_dot))
+            if (any(line.intersects_bbox(other) for other in taken)
+                    or any(other.intersects_bbox(box) for other in lines)):
+                continue
+            spot = (dx_pt, dy_pt, ha, va, box)
+            if not any(_covers_dot(box, dot) or _crosses_dot(line.vertices, dot)
+                       for dot in dots if dot is not own_dot):
+                chosen = spot
                 break
+            second_best = second_best or spot
 
+        chosen = chosen or second_best
         if chosen is None:
             annotation.remove()
             continue
 
-        scale = x_extent / 400.0
-        placed.append((bx + chosen[0] * scale, by + chosen[1] * scale))
+        dx_pt, dy_pt, ha, va, box = chosen
+        annotation.set_position((dx_pt, dy_pt))
+        annotation.set_ha(ha)
+        annotation.set_va(va)
+        placed.append((bx + dx_pt * scale, by + dy_pt * scale))
+        if box is not None:
+            taken.append(box)
+            lines.append(Path(_name_line(box, own_dot)))
+            ax.plot(*ax.transData.inverted().transform(lines[-1].vertices).T,
+                    color='#6F6F6F', linewidth=1.0, zorder=11)
+
+
+def _parts_line(xbases, walks):
+    """What a team's balls in play were worth, and its walks.
+
+    One line, or two (split after "bases") when one is wider than a field.
+    """
+    count = len(xbases)
+    parts = (f"{count} ball{'' if count == 1 else 's'} in play "
+             f"worth {sum(xbases):.1f} bases",
+             f"+ {walks} walk{'' if walks == 1 else 's'}/HBP")
+    line = ' '.join(parts)
+    fits = _line_ems(line) * _PARTS_TEXT / 72 <= _FIELD_W
+    return line if fits else '\n'.join(parts)
+
+
+def _draw_team_heading(ax, name, logo_name, parts):
+    """The team's logo and name, and its parts line, centered above a field."""
+    row = [TextArea(name, textprops=dict(
+        fontsize=20, fontweight='bold', color=PALETTE['text'],
+        fontfamily=heading_font()))]
+    logo = _row_logo(logo_name)
+    if logo is not None:
+        row.insert(0, OffsetImage(logo, zoom=30 / logo.shape[0]))   # 30 pt tall
+    heading = VPacker(align='center', pad=0, sep=3, children=[
+        HPacker(children=row, align='center', pad=0, sep=8),
+        TextArea(parts, textprops=dict(fontsize=_PARTS_TEXT, color=PALETTE['text'],
+                                       multialignment='center'))])
+    ax.add_artist(AnnotationBbox(heading, (0.5, 1), xybox=(0, 7),
+                                 xycoords='axes fraction',
+                                 boxcoords='offset points',
+                                 box_alignment=(0.5, 0), frameon=False, pad=0))
+
+
+def _draw_bases_legend(fig, y):
+    """The five dots, as the fields draw them, in one row centered on ``y``."""
+    def text(string, **font):
+        return TextArea(string, textprops=dict(color=PALETTE['text'], **font))
+
+    row = [text('Estimated bases', fontsize=14, fontweight='bold')]
+    for label, color, size in zip(_STEP_LABELS, _step_colors(), _DOT_DIAMETERS):
+        dot = DrawingArea(size, size)
+        dot.add_artist(patches.Circle((size / 2, size / 2), size / 2, facecolor=color,
+                                      edgecolor=darken(color, 0.45),
+                                      linewidth=_DOT_EDGE))
+        row.append(HPacker(children=[dot, text(label, fontsize=14)],
+                           align='center', pad=0, sep=5))
+    fig.add_artist(AnnotationBbox(
+        HPacker(children=row, align='center', pad=0, sep=20), (0.5, y),
+        xycoords='figure fraction', box_alignment=(0.5, 0.5), frameon=False, pad=0))
+
+
+def _field_limits(balls, deepest_fence):
+    """``(half_width, bottom, top)`` in plot units, shared by both fields.
+
+    The foul lines, drawn to 48 ft past the deepest fence, fill the width.
+    When a ball landed farther out than that, the limits widen a little at a
+    time, in the same shape, until its whole dot is inside.
+    """
+    usual_top = deepest_fence + 12
+    half = np.sqrt(0.5) * usual_top
+    for _ in range(150):         # stops at about four times the usual size
+        per_inch = 2 * half / _FIELD_W
+        dots = [(abs(b['x']), b['y'], _dot_radius(b['xbases']) / 72 * per_inch)
+                for b in balls]
+        bottom = min([-5.0] + [y - r for _, y, r in dots])
+        top = bottom + _FIELD_H * per_inch
+        if top >= usual_top and all(x + r <= half and y + r <= top
+                                    for x, y, r in dots):
+            break
+        half *= 1.01
+    return half, bottom, top
 
 
 def spray_chart(home_outcomes, away_outcomes,
@@ -1855,10 +2014,15 @@ def spray_chart(home_outcomes, away_outcomes,
                 images_dir="images",
                 pipeline=None):
     """
-    Creates side-by-side spray chart visualizations with stadium-specific dimensions.
+    Where each team hit the ball and what the contact was worth, side by side.
 
-    Shows batted ball locations with team logos, colored rings indicating expected
-    outcome based on the batted ball model (Out, Single, XBH, HR).
+    Each ball in play is a dot at its landing spot, on a field with the park's
+    own fence. Its color and size come from its estimated bases, in five steps
+    from an out to a home run, and the best-hit balls are drawn on top. Above
+    each field are the team's logo, its name and one line with the parts, such
+    as "25 balls in play worth 14.8 bases + 3 walks/HBP". A ball with no landing
+    spot is left out of the dots, the count and the sum. Up to five hitters per
+    team are named.
 
     Args:
         home_outcomes: List of home team outcome tuples
@@ -1870,7 +2034,7 @@ def spray_chart(home_outcomes, away_outcomes,
         home_win_percentage: Home deserve-to-win %
         away_win_percentage: Away deserve-to-win %
         tie_percentage: Tie percentage
-        mlb_team_logos: List of team logo dictionaries
+        mlb_team_logos: Not read; it stays in the signature for existing callers
         formatted_date: Date string for display
         venue_name: Stadium name for fence dimensions
         images_dir: Directory to save output
@@ -1891,191 +2055,114 @@ def spray_chart(home_outcomes, away_outcomes,
     home_display_name = get_display_team_name(home_team)
     away_display_name = get_display_team_name(away_team)
 
-    fig, (ax_away, ax_home) = plt.subplots(1, 2, figsize=(16, 9.5), dpi=150)
+    # Process outcomes
+    batted_balls = {'home': [], 'away': []}
+    walk_counts = {'home': 0, 'away': 0}
+
+    for team_key, team_outcomes in [('home', home_outcomes), ('away', away_outcomes)]:
+        for outcome in team_outcomes:
+            outcome_data = outcome[0] if isinstance(outcome, tuple) else outcome
+            player_name = outcome[2] if isinstance(outcome, tuple) and len(outcome) > 2 else ''
+
+            if isinstance(outcome_data, str) and outcome_data == 'walk':
+                walk_counts[team_key] += 1
+                continue
+
+            if not isinstance(outcome_data, dict):
+                continue
+
+            coord_x = outcome_data.get('coord_x')
+            coord_y = outcome_data.get('coord_y')
+            if pd.isna(coord_x) or pd.isna(coord_y):
+                continue
+
+            # Spray angle from coordinates, measured from the calibrated
+            # rendering vertex so home runs plot inside the foul lines
+            spray_angle = calculate_spray_angle_calibrated(coord_x, coord_y)
+
+            # Distance: use Statcast totalDistance (feet) when available; fall back to physics estimate
+            launch_speed = outcome_data.get('launch_speed')
+            launch_angle = outcome_data.get('launch_angle')
+            total_distance = outcome_data.get('total_distance')
+            if pd.notna(total_distance) and float(total_distance) > 0:
+                distance_ft = float(total_distance)
+            elif pd.notna(launch_speed) and pd.notna(launch_angle):
+                distance_ft = calculate_landing_distance(launch_speed, launch_angle)
+            else:
+                continue                  # nothing says where it landed
+            distance = distance_ft * FEET_TO_PLOT  # Convert to plot units
+
+            outcome_data['venue_name'] = outcome_data.get('venue_name', venue_name)
+            xbases = calculate_expected_bases_for_spray(outcome_data, pipeline)
+
+            angle_rad = np.radians(90 - spray_angle)
+            batted_balls[team_key].append({
+                'x': distance * np.cos(angle_rad),
+                'y': distance * np.sin(angle_rad),
+                'xbases': xbases,
+                # Surname for labeling top batted balls. Not split()[-1]:
+                # that labels "Vladimir Guerrero Jr." as "Jr.".
+                'last_name': surname(player_name),
+            })
+
+    fig = plt.figure(figsize=(_SPRAY_W, _SPRAY_H), dpi=150)
     try:
         fig.patch.set_facecolor(PALETTE['bg'])
-        for ax in (ax_away, ax_home):
-            ax.set_facecolor(PALETTE['bg'])
-        # The header comes first: the legend hangs off its bottom edge and the
-        # fields sit below that. width_in is the saved width, a little under
-        # the figure's 16 in.
         band_bottom = draw_game_header(
             fig, 'Who hit the ball better?',
             _result_lines(away_display_name, away_score,
                           home_display_name, home_score,
                           formatted_date, percentages),
             logo=_watermark_logo_rgba(), handle=WATERMARK_HANDLE,
-            site=WATERMARK_SITE, width_in=15.7)
-        # The 0.08 leaves the legend its own lane: an equal-aspect field at a
-        # deep stadium pushes the team heading up toward the header.
-        plt.subplots_adjust(left=0.015, right=0.985, top=band_bottom - 0.08,
-                            bottom=0.05, wspace=0.0)
-    
-        # Process outcomes
-        batted_balls = {'home': [], 'away': []}
-        walk_counts = {'home': 0, 'away': 0}
-    
-        for team_key, team_outcomes in [('home', home_outcomes), ('away', away_outcomes)]:
-            for outcome in team_outcomes:
-                outcome_data = outcome[0] if isinstance(outcome, tuple) else outcome
-                player_name = outcome[2] if isinstance(outcome, tuple) and len(outcome) > 2 else ''
+            site=WATERMARK_SITE, width_in=_SPRAY_SAVED_W)
 
-                if outcome_data == 'walk':
-                    walk_counts[team_key] += 1
-                    continue
-
-                if not isinstance(outcome_data, dict):
-                    continue
-
-                coord_x = outcome_data.get('coord_x')
-                coord_y = outcome_data.get('coord_y')
-
-                if coord_x is None or coord_y is None:
-                    continue
-
-                # Spray angle from coordinates, measured from the calibrated
-                # rendering vertex so home runs plot inside the foul lines
-                spray_angle = calculate_spray_angle_calibrated(coord_x, coord_y)
-
-                # Distance: use Statcast totalDistance (feet) when available; fall back to physics estimate
-                launch_speed = outcome_data.get('launch_speed')
-                launch_angle = outcome_data.get('launch_angle')
-                total_distance = outcome_data.get('total_distance')
-                if pd.notna(total_distance) and float(total_distance) > 0:
-                    distance_ft = float(total_distance)
-                else:
-                    distance_ft = calculate_landing_distance(launch_speed, launch_angle)
-                distance = distance_ft * FEET_TO_PLOT  # Convert to plot units
-
-                outcome_data['venue_name'] = outcome_data.get('venue_name', venue_name)
-                xbases = calculate_expected_bases_for_spray(outcome_data, pipeline)
-
-                angle_rad = np.radians(90 - spray_angle)
-                plot_x = distance * np.cos(angle_rad)
-                plot_y = distance * np.sin(angle_rad)
-
-                # Surname for labeling top batted balls. Not split()[-1]:
-                # that labels "Vladimir Guerrero Jr." as "Jr.".
-                last_name = surname(player_name)
-
-                batted_balls[team_key].append({
-                    'x': plot_x,
-                    'y': plot_y,
-                    'xbases': xbases,
-                    'last_name': last_name,
-                })
-    
-        # Axis limits based on stadium dimensions
         dims = STADIUM_DIMENSIONS.get(venue_name, DEFAULT_STADIUM_DIMENSIONS)
-        if isinstance(dims, list):
-            max_fence = max(dist for _, dist in dims) * FEET_TO_PLOT
-        else:
-            max_fence = max(dims.values()) * FEET_TO_PLOT
-        axis_limit = max_fence + 12
-        x_extent = axis_limit * 0.80
+        distances = [d for _, d in dims] if isinstance(dims, list) else dims.values()
+        x_extent, y_bottom, y_top = _field_limits(
+            batted_balls['away'] + batted_balls['home'],
+            max(distances) * FEET_TO_PLOT)
+        fills, sizes = _step_colors(), np.square(_DOT_DIAMETERS)
+        parts = {team_key: _parts_line([b['xbases'] for b in balls],
+                                       walk_counts[team_key])
+                 for team_key, balls in batted_balls.items()}
 
-        # Plot each team
-        for ax, team_key, display_name, logo_name in [
-            (ax_away, 'away', away_display_name, away_logo_name),
-            (ax_home, 'home', home_display_name, home_logo_name)
-        ]:
-            fence_labels = draw_baseball_field(ax, venue_name)
-            ax.grid(False)
-
-            logo_url = get_team_logo(logo_name, mlb_team_logos)
-
-            if not logo_url:
-                print(f"Warning: No logo found for {display_name} (tried: {logo_name})")
-
-            for bb in batted_balls[team_key]:
-                color = get_expected_bases_color(bb['xbases'])
-
-                if logo_url:
-                    img = getImage(logo_url, zoom=0.45, size=(40, 40), alpha=0.85)
-                else:
-                    img = None
-
-                if img:
-                    ab = AnnotationBbox(img, (bb['x'], bb['y']), frameon=False, zorder=10)
-                    ax.add_artist(ab)
-
-                    # Subtle continuous-color halo around the logo. The cmap
-                    # carries alpha (transparent at xbases=0 -> opaque at HR),
-                    # so outs effectively disappear and hits pop. No explicit
-                    # alpha on the patch — that would override the cmap's alpha.
-                    ring = plt.Circle(
-                        (bb['x'], bb['y']), radius=5.5,
-                        fill=False, edgecolor=color,
-                        linewidth=1.6, zorder=9
-                    )
-                    ax.add_patch(ring)
-                else:
-                    # Fallback: filled circle with team color + outcome ring.
-                    # 1.2px white stroke separates overlapping dots cleanly.
-                    fill_color = get_team_color(team_colors, display_name)
-                    dot = plt.Circle(
-                        (bb['x'], bb['y']), radius=4.0,
-                        facecolor=fill_color, edgecolor='white',
-                        linewidth=1.2, alpha=0.9, zorder=10
-                    )
-                    ax.add_patch(dot)
-                    ring = plt.Circle(
-                        (bb['x'], bb['y']), radius=5.5,
-                        fill=False, edgecolor=color,
-                        linewidth=1.6, zorder=9
-                    )
-                    ax.add_patch(ring)
-
+        for i, (team_key, display_name, logo_name) in enumerate([
+                ('away', away_display_name, away_logo_name),
+                ('home', home_display_name, home_logo_name)]):
+            ax = fig.add_axes([(_SPRAY_MARGIN + i * (_FIELD_W + _FIELD_GAP)) / _SPRAY_W,
+                               _FIELD_BOTTOM / _SPRAY_H,
+                               _FIELD_W / _SPRAY_W, _FIELD_H / _SPRAY_H], label='field')
             ax.set_xlim(-x_extent, x_extent)
-            ax.set_ylim(-3, axis_limit)
+            ax.set_ylim(y_bottom, y_top)
             ax.set_aspect('equal')
             ax.axis('off')
+            fence_labels = draw_baseball_field(ax, venue_name,
+                                               foul_line_length=x_extent * np.sqrt(2))
 
-            # Label every hit-quality ball (xbases >= 1.0 — well-struck singles
-            # and better), capped at 10 to prevent overlap on slug-fests. Quiet
-            # games fall back to top 3 by xbases so something still gets named.
-            # After the limits, never before: the labels are checked in pixels,
+            # Weakest first, so a well-hit ball is never under an out.
+            balls = sorted(batted_balls[team_key], key=lambda b: b['xbases'])
+            steps = [_bases_step(b['xbases']) for b in balls]
+            ax.scatter([b['x'] for b in balls], [b['y'] for b in balls],
+                       s=[sizes[step] for step in steps],
+                       c=[fills[step] for step in steps],
+                       edgecolors=[darken(fills[step], 0.45) for step in steps],
+                       linewidths=_DOT_EDGE, zorder=10)
+
+            # After the limits, never before: the names are checked in pixels,
             # and pixels only mean anything once the axes knows its own scale.
-            _place_spray_labels(ax, batted_balls[team_key], x_extent, axis_limit,
-                                min_xbases=1.0, max_labels=10, fallback_top=3,
+            _place_spray_labels(ax, balls, x_extent, y_top,
+                                min_xbases=1.0, max_labels=5, fallback_top=3,
                                 extra_obstacles=fence_labels)
+            _draw_team_heading(ax, display_name, logo_name, parts[team_key])
 
-            bip_count = len(batted_balls[team_key])
-            walk_count = walk_counts[team_key]
-            ax.set_title(f"{display_name}\n{bip_count} BIP  •  {walk_count} BB/HBP",
-                         fontsize=16, fontweight='bold', pad=8,
-                         color=PALETTE['text'], fontfamily=heading_font())
+        # The legend sits halfway between the header and the team headings.
+        headings_top = _FIELD_BOTTOM + _FIELD_H + _HEADING_H
+        if any('\n' in line for line in parts.values()):
+            headings_top += _PARTS_ROW_H
+        _draw_bases_legend(fig, (band_bottom + headings_top / _SPRAY_H) / 2)
 
-        # Continuous Estimated Bases legend: a horizontal colorbar inset.
-        # Centered at fig x=0.5 and hung off the header's bottom edge, so the
-        # whole legend (label, bar, outcome row) sits in clear air below the
-        # band rather than straddling it.
-        cbar_ax = fig.add_axes([0.35, band_bottom - 0.075, 0.30, 0.018])
-        sm = ScalarMappable(norm=ESTIMATED_BASES_NORM, cmap=ESTIMATED_BASES_CMAP)
-        sm.set_array([])
-        cbar = fig.colorbar(sm, cax=cbar_ax, orientation='horizontal')
-        # No numerals: "2.0 estimated bases" means nothing to a reader, and the
-        # Out/1B/2B/3B/HR row underneath already says what the scale is.
-        cbar.set_ticks([])
-        cbar.outline.set_visible(False)
-
-        fig.text(0.5, band_bottom - 0.030, 'Estimated Bases',
-                 fontsize=11, fontweight='bold', ha='center', va='top',
-                 color=PALETTE['text'], fontfamily=heading_font())
-
-        # Outcome row beneath the bar. x positions are derived from the
-        # colorbar axes' own bounds, so moving/resizing cbar_ax can no longer
-        # leave the labels behind.
-        cb_pos = cbar_ax.get_position()
-        outcome_labels = ['Out', '1B', '2B', '3B', 'HR']
-        for i, outcome_label in enumerate(outcome_labels):
-            x_frac = cb_pos.x0 + cb_pos.width * i / (len(outcome_labels) - 1)
-            fig.text(x_frac, cb_pos.y0 - 0.008, outcome_label,
-                     fontsize=11, ha='center', va='top',
-                     color=PALETTE['text_muted'], fontstyle='italic')
-
-        fig.text(0.5, 0.015, 'Stadium dimensions are estimated for this visual',
-                 fontsize=9, fontstyle='italic', color=PALETTE['text_muted'],
+        fig.text(0.5, 0.12 / _SPRAY_H, 'Stadium dimensions are estimated for this visual',
+                 fontsize=_SPRAY_TEXT, fontstyle='italic', color=PALETTE['text_muted'],
                  ha='center', va='bottom')
 
         filepath = _out_path(images_dir, away_display_name, home_display_name,

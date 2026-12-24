@@ -1,15 +1,13 @@
-"""The Estimated Bases legend lives below the title strip, not inside it.
+"""The spray chart's legend has its own lane, and names miss the fence texts.
 
-``spray_chart`` mounts a horizontal colorbar plus an ``Estimated Bases`` label
-and an ``Out/1B/2B/3B/HR`` row between the title strip and the two field axes.
-Those three pieces were positioned with literals chosen for the old cream
-header (``0.808`` / ``0.852``), so once the strip became a filled band they
-straddled its bottom edge: dark label text on the band, the bar half in and
-half out.
+``spray_chart`` draws one row under the header, ``Estimated bases`` and then
+the five dots labeled ``Out/1B/2B/3B/HR``, and the team headings below that.
+These tests pin the whole row to clear air, below the header band's bottom
+edge and above the headings, and check it with the Agg renderer on both the
+default palette and a filled band.
 
-These tests pin the legend to the strip's own geometry — everything below the
-band's bottom edge, above the team headings — and check it with the Agg
-renderer on both the default palette and a filled band.
+The second half covers balls that land beside a corner fence distance: the
+hitter's name may not sit on that text or on another name.
 """
 
 import matplotlib
@@ -17,11 +15,18 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
+from matplotlib.patches import Circle  # noqa: E402
+from matplotlib.text import Text  # noqa: E402
 
 from Simulator import visualizations as viz  # noqa: E402
 from Simulator.style import PALETTE  # noqa: E402
 
 OUTCOME_LABELS = ('Out', '1B', '2B', '3B', 'HR')
+
+
+@pytest.fixture(autouse=True)
+def no_logo_downloads(monkeypatch):
+    monkeypatch.setattr(viz, 'getImage', lambda *a, **k: None)
 
 
 class _FixedPipeline:
@@ -63,21 +68,22 @@ def _measure(fig):
     def frac(artist):
         return artist.get_window_extent(renderer=renderer).transformed(inv)
 
-    label = [t for t in fig.texts if t.get_text() == 'Estimated Bases']
-    assert len(label) == 1, f"expected one legend label, found {len(label)}"
+    texts = [t for t in fig.findobj(Text) if t.get_visible()]
+    label = [t for t in texts if t.get_text() == 'Estimated bases']
+    assert len(label) == 1, f"expected one legend title, found {len(label)}"
 
-    outcome_row = [t for t in fig.texts if t.get_text() in OUTCOME_LABELS]
+    outcome_row = [t for t in texts if t.get_text() in OUTCOME_LABELS]
     assert len(outcome_row) == len(OUTCOME_LABELS), (
         f"expected {len(OUTCOME_LABELS)} outcome labels, found {len(outcome_row)}"
     )
 
-    headings = [a.title for a in fig.axes if a.get_title()]
-    assert headings, "expected at least one team heading"
+    dots = fig.findobj(Circle)
+    assert len(dots) == len(OUTCOME_LABELS), (
+        f"expected {len(OUTCOME_LABELS)} legend dots, found {len(dots)}"
+    )
 
-    # The colorbar axes is the only one whose height is a sliver.
-    bars = [a for a in fig.axes
-            if 0 < a.get_position().height < 0.05 and a.get_position().width > 0.2]
-    assert len(bars) == 1, f"expected one colorbar axes, found {len(bars)}"
+    headings = [t for t in texts if t.get_text() in ('Tigers', 'White Sox')]
+    assert len(headings) == 2, "expected two team headings"
 
     # The header's own bottom edge, read off the strip it reserved.
     strips = [a for a in fig.axes if a.get_label() == 'title_strip']
@@ -85,9 +91,7 @@ def _measure(fig):
 
     return {
         'strip_bottom': strips[0].get_position().y0,
-        'label': frac(label[0]),
-        'bar': bars[0].get_position(),
-        'outcomes': [frac(t) for t in outcome_row],
+        'legend': [frac(a) for a in (*label, *outcome_row, *dots)],
         'headings': [frac(t) for t in headings],
     }
 
@@ -130,20 +134,17 @@ def banded_palette():
 
 
 def _assert_legend_below_strip(boxes):
-    label, bar, strip_bottom = boxes['label'], boxes['bar'], boxes['strip_bottom']
-
-    assert label.y1 < strip_bottom - 0.01, (
-        f"legend label top at {label.y1:.4f} is not clear of the strip bottom "
+    strip_bottom = boxes['strip_bottom']
+    legend_top = max(b.y1 for b in boxes['legend'])
+    assert legend_top < strip_bottom - 0.01, (
+        f"legend top at {legend_top:.4f} is not clear of the strip bottom "
         f"({strip_bottom:.4f})"
     )
-    assert bar.y1 < label.y0, (
-        f"colorbar top at {bar.y1:.4f} overlaps the label bottom ({label.y0:.4f})"
-    )
 
-    lowest_legend = min(b.y0 for b in boxes['outcomes'])
+    legend_bottom = min(b.y0 for b in boxes['legend'])
     highest_heading = max(b.y1 for b in boxes['headings'])
-    assert lowest_legend > highest_heading, (
-        f"outcome row bottom at {lowest_legend:.4f} collides with the tallest "
+    assert legend_bottom > highest_heading, (
+        f"legend bottom at {legend_bottom:.4f} collides with the tallest "
         f"team heading top ({highest_heading:.4f})"
     )
 
@@ -158,29 +159,29 @@ def test_legend_sits_below_the_strip_with_a_filled_band(spray_boxes, banded_pale
 
 # --- Player-name labels vs the fence distance texts -------------------------
 
-def _fence_anchor_plot_xy(angle_deg, dist_ft):
-    """Plot coords of a fence distance label, mirroring draw_baseball_field."""
-    angle_rad = np.radians(90 - angle_deg)
-    label_dist = dist_ft * viz.FEET_TO_PLOT + 6
-    return label_dist * np.cos(angle_rad), label_dist * np.sin(angle_rad)
+def _fence_anchor_plot_xy(side, dist_ft):
+    """Plot coords of a corner distance's top inner corner, mirroring
+    draw_baseball_field. ``side`` is -1 for left field and 1 for right."""
+    fence = np.sqrt(0.5) * dist_ft * viz.FEET_TO_PLOT
+    beside = np.sqrt(0.5) * viz._FENCE_TEXT_GAP / 2
+    return side * (fence + beside), fence - beside
 
 
 def _ball_at_right_field_fence_label(name, extra_ft=0.0):
     """A batted ball that lands on the right-field distance text.
 
-    Spray angle 45 degrees (the right-field line) by construction: the
-    calibrated rendering vertex is (127.4, 215.0), so equal x and y deltas
-    give a 45-degree angle. The distance is the fence distance plus the same
-    6 plot units draw_baseball_field pushes its label past the fence.
+    The text hangs below and outside its anchor and is about 13 plot units
+    wide and 5 tall, so its middle is 6 to the right and 3 down from there.
+    The coordinates point at that spot from the calibrated rendering vertex.
     """
-    rf_dist_ft = viz.DEFAULT_STADIUM_DIMENSIONS[-1][1]
-    total_distance = rf_dist_ft + 6 / viz.FEET_TO_PLOT + extra_ft
+    x, y = _fence_anchor_plot_xy(1, viz.DEFAULT_STADIUM_DIMENSIONS[-1][1])
+    x, y = x + 6, y - 3
     data = {
         'launch_speed': 104.0,
         'launch_angle': 28.0,
-        'total_distance': total_distance,
-        'coord_x': viz.VERTEX_CALIBRATED_X + 50.0,
-        'coord_y': viz.VERTEX_CALIBRATED_Y - 50.0,
+        'total_distance': np.hypot(x, y) / viz.FEET_TO_PLOT + extra_ft,
+        'coord_x': viz.VERTEX_CALIBRATED_X + x,
+        'coord_y': viz.VERTEX_CALIBRATED_Y - y,
         'bat_side': 'R',
         'temp_f': 72.0,
         'roof_closed': False,
@@ -189,9 +190,10 @@ def _ball_at_right_field_fence_label(name, extra_ft=0.0):
 
 
 def _label_boxes(fig):
-    """(name-label boxes, fence-text boxes) in display pixels, per field axes."""
+    """(name boxes, fence-text boxes, dot centers) in display pixels, per field."""
     renderer = fig.canvas.get_renderer()
-    field_axes = [a for a in fig.axes if a.get_title()]
+    field_axes = [a for a in fig.axes if a.get_label() == 'field']
+    assert len(field_axes) == 2
     per_axes = []
     for ax in field_axes:
         names, fences = [], []
@@ -201,7 +203,8 @@ def _label_boxes(fig):
                 names.append((text.get_text(), box))
             elif text.get_text().endswith("'"):
                 fences.append((text.get_text(), box))
-        per_axes.append((names, fences))
+        dots = ax.transData.transform(ax.collections[0].get_offsets())
+        per_axes.append((names, fences, dots))
     return per_axes
 
 
@@ -229,9 +232,12 @@ def fence_collision_boxes(monkeypatch, tmp_path):
 
 
 def test_name_labels_never_sit_on_a_fence_distance_text(fence_collision_boxes):
-    """A wall-scraper's name must not be drawn over the 335' text."""
-    for names, fences in fence_collision_boxes:
-        assert fences, "expected the fence distance texts to be drawn"
+    """A wall-scraper's name must not be drawn over the corner distance."""
+    for names, fences, dots in fence_collision_boxes:
+        assert names, "expected at least one name to find a clear spot"
+        assert len(fences) == 3, "expected the fence distance texts to be drawn"
+        assert any(box.contains(*dot) for _, box in fences for dot in dots), (
+            "expected a ball on a fence distance text")
         for name, name_box in names:
             for fence, fence_box in fences:
                 assert not name_box.overlaps(fence_box), (
@@ -241,7 +247,7 @@ def test_name_labels_never_sit_on_a_fence_distance_text(fence_collision_boxes):
 
 def test_name_labels_never_sit_on_each_other(fence_collision_boxes):
     """Stacked wall-scrapers get separated, or dropped — never overprinted."""
-    for names, _ in fence_collision_boxes:
+    for names, _, _ in fence_collision_boxes:
         for i, (name_a, box_a) in enumerate(names):
             for name_b, box_b in names[i + 1:]:
                 assert not box_a.overlaps(box_b), (

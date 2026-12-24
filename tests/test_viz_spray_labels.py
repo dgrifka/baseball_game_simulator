@@ -1,6 +1,6 @@
 """Spray-chart player labels avoid the fence-distance texts.
 
-On spray charts, ``_place_spray_labels`` scores 8 candidate offsets per player
+On spray charts, ``_place_spray_labels`` scores 10 candidate offsets per player
 label against the other player labels and the axis bounds — but not against the
 three fence-distance texts (``328'`` / ``410'`` style) that
 ``draw_baseball_field`` places just outside the fence. A wall-scraper's label
@@ -21,12 +21,12 @@ import matplotlib.pyplot as plt  # noqa: E402
 from Simulator.visualizations import _place_spray_labels  # noqa: E402
 
 # Mirrors of the constants inside _place_spray_labels: approximate label size
-# in data coords, and the point-offset-to-data scale of x_extent / 400.
-LABEL_HALF_W = 18
-LABEL_HALF_H = 8
+# in data coords, and the point-offset-to-data scale of x_extent / 200.
+LABEL_HALF_W = 28
+LABEL_HALF_H = 12
 X_EXTENT = 200
 AXIS_LIMIT = 180
-SCALE = X_EXTENT / 400.0
+SCALE = X_EXTENT / 200.0
 
 BALL = {"x": 0, "y": 100, "xbases": 4.0, "last_name": "Test"}
 
@@ -45,10 +45,10 @@ def _place_one(extra_obstacles):
 def test_default_placement_is_unchanged_without_obstacles():
     """With no obstacles the label keeps its current below-right spot.
 
-    (12, -12) is the closest candidate plus the below bonus. If this moves,
+    (11, -11) is the closest candidate plus the below bonus. If this moves,
     the fix changed placement for balls nowhere near a fence text.
     """
-    assert _place_one(extra_obstacles=None) == (12, -12)
+    assert _place_one(extra_obstacles=None) == (11, -11)
 
 
 def test_label_moves_off_a_fence_distance_text():
@@ -56,12 +56,12 @@ def test_label_moves_off_a_fence_distance_text():
 
     The obstacle sits exactly where the default label anchor would land
     (adjusted for ha='left' / va='bottom' the way the fix adjusts fence
-    texts), so keeping (12, -12) would mean drawing on top of it.
+    texts), so keeping (11, -11) would mean drawing on top of it.
     """
-    obstacle = (BALL["x"] + 12 * SCALE, BALL["y"] - 12 * SCALE, "left")
+    obstacle = (BALL["x"] + 11 * SCALE, BALL["y"] - 11 * SCALE, "left")
     dx, dy = _place_one(extra_obstacles=[obstacle])
 
-    assert (dx, dy) != (12, -12)
+    assert (dx, dy) != (11, -11)
 
     # The chosen anchor must clear the obstacle's adjusted centre by at
     # least one full label footprint (normalized Chebyshev distance >= 1).
